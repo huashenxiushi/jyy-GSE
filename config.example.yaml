@@ -1,0 +1,23 @@
+default_provider: deepseek-chat
+
+providers:
+  - name: deepseek-chat
+    protocol: openai
+    model: deepseek-chat
+    base_url: https://api.deepseek.com/v1
+    api_key: ${DEEPSEEK_API_KEY}
+    thinking: false
+
+  - name: deepseek-reasoner
+    protocol: openai
+    model: deepseek-reasoner
+    base_url: https://api.deepseek.com/v1
+    api_key: ${DEEPSEEK_API_KEY}
+    thinking: true
+
+  - name: claude-sonnet
+    protocol: anthropic
+    model: claude-sonnet-4-20250514
+    base_url: https://api.anthropic.com
+    api_key: ${ANTHROPIC_API_KEY}
+    thinking: true
