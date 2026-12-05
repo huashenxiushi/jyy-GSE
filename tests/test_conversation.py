@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from assistant.core.conversation import ConversationManager, Message
+from assistant.core.conversation import (
+    ConversationManager,
+    Message,
+    ThinkingBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 
 
 def test_add_multiple_turns_and_export_formats():
@@ -80,3 +86,80 @@ def test_empty_user_message_raises(content):
     conversation = ConversationManager()
     with pytest.raises(ValueError):
         conversation.add_user_message(content)
+
+
+def test_structured_tool_messages_and_public_history():
+    conversation = ConversationManager()
+    conversation.add_user_message("读一下 a.txt")
+    conversation.add_assistant_message(
+        "",
+        thinking="先看文件",
+        tool_uses=[ToolUseBlock("call_1", "read_file", {"file_path": "a.txt"})],
+        thinking_blocks=[ThinkingBlock("先看文件", "sig-1")],
+    )
+    conversation.add_tool_results_message(
+        [ToolResultBlock("call_1", "read_file", "文件内容")]
+    )
+
+    history = conversation.to_public_history()
+    assert history[0] == {"role": "user", "content": "读一下 a.txt", "thinking": None}
+    assert history[1] == {
+        "role": "assistant",
+        "content": "",
+        "thinking": "先看文件",
+        "tool_uses": [
+            {
+                "tool_use_id": "call_1",
+                "tool_name": "read_file",
+                "arguments": {"file_path": "a.txt"},
+            }
+        ],
+    }
+    assert history[2] == {
+        "role": "user",
+        "content": "",
+        "thinking": None,
+        "tool_results": [
+            {
+                "tool_use_id": "call_1",
+                "tool_name": "read_file",
+                "content": "文件内容",
+                "is_error": False,
+            }
+        ],
+    }
+
+
+def test_pop_last_if_user_does_not_remove_tool_results_message():
+    conversation = ConversationManager()
+    conversation.add_user_message("读文件")
+    conversation.add_assistant_message(
+        "",
+        tool_uses=[ToolUseBlock("call_1", "read_file", {"file_path": "a.txt"})],
+    )
+    conversation.add_tool_results_message(
+        [ToolResultBlock("call_1", "read_file", "内容")]
+    )
+
+    assert conversation.pop_last_if_user() is None
+    assert conversation.message_count == 3
+
+
+def test_rollback_to_truncates_history():
+    conversation = ConversationManager()
+    conversation.add_user_message("a")
+    conversation.add_assistant_message("b")
+    conversation.add_user_message("c")
+
+    conversation.rollback_to(1)
+
+    assert conversation.message_count == 1
+    assert conversation.to_api_messages() == [{"role": "user", "content": "a"}]
+
+
+def test_to_api_messages_supports_anthropic_protocol():
+    conversation = ConversationManager()
+    conversation.add_user_message("hi")
+
+    assert conversation.to_api_messages("anthropic") == [{"role": "user", "content": "hi"}]
+

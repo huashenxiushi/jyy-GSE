@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket 后端：多供应商流式纯对话。"""
+"""FastAPI + WebSocket 后端：流式对话与单步工具调用。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import contextlib
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -17,8 +17,22 @@ from pydantic import BaseModel
 
 from assistant.core.client import LLMClient, create_client
 from assistant.core.config import AppConfig, ConfigError, ProviderConfig, load_config
-from assistant.core.conversation import ConversationManager
-from assistant.core.events import StreamEnd, TextDelta, ThinkingDelta
+from assistant.core.conversation import (
+    ConversationManager,
+    ThinkingBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+)
+from assistant.core.events import (
+    StreamEnd,
+    TextDelta,
+    ThinkingComplete,
+    ThinkingDelta,
+    ToolCallComplete,
+    ToolCallStart,
+)
+from assistant.core.tools.base import ToolResult
+from assistant.core.tools.registry import ToolRegistry, create_default_registry
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 INDEX_FILE = WEB_DIR / "index.html"
@@ -36,6 +50,7 @@ def _is_generating(app: FastAPI) -> bool:
 def create_app(
     config: AppConfig | None = None,
     client_factory: Callable[[ProviderConfig], LLMClient] = create_client,
+    tool_registry: ToolRegistry | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -44,6 +59,7 @@ def create_app(
     current_provider = config.get_provider()
     client = client_factory(current_provider)
     conversation = ConversationManager()
+    registry = tool_registry if tool_registry is not None else create_default_registry()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -62,6 +78,7 @@ def create_app(
     app.state.conversation = conversation
     app.state.active_task = None
     app.state.client_factory = client_factory
+    app.state.tool_registry = registry
 
     @app.get("/")
     async def index() -> HTMLResponse:
@@ -76,6 +93,20 @@ def create_app(
         return {
             "current": app.state.current_provider.name,
             "providers": app.state.config.public_providers(),
+        }
+
+    @app.get("/api/tools")
+    async def tools() -> dict:
+        return {
+            "tools": [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "category": tool.category,
+                    "is_read_only": tool.is_read_only,
+                }
+                for tool in app.state.tool_registry.list_tools()
+            ]
         }
 
     @app.post("/api/provider")
@@ -106,42 +137,184 @@ def create_app(
     async def _stream_reply(websocket: WebSocket, content: str) -> None:
         conversation_manager: ConversationManager = app.state.conversation
         llm_client: LLMClient = app.state.client
+        registry: ToolRegistry = app.state.tool_registry
+        protocol = app.state.current_provider.protocol
 
+        checkpoint = conversation_manager.message_count
         conversation_manager.add_user_message(content)
-        thinking_buf = ""
-        text_buf = ""
-        input_tokens = 0
-        output_tokens = 0
+
+        def new_state() -> dict[str, Any]:
+            return {
+                "text": "",
+                "thinking": "",
+                "thinking_blocks": [],
+                "tool_calls": [],
+                "input_tokens": 0,
+                "output_tokens": 0,
+            }
+
+        first_state = new_state()
+        second_state = new_state()
+        phase = "first"
+        tool_assistant_saved = False
+        assistant_saved = False
+
+        async def run_stream(
+            state: dict[str, Any],
+            tools_arg: list[dict] | None,
+            send_tool_events: bool,
+        ) -> None:
+            async for event in llm_client.stream_chat(
+                conversation_manager.to_api_messages(protocol), tools=tools_arg
+            ):
+                if isinstance(event, ThinkingDelta):
+                    state["thinking"] += event.text
+                    await websocket.send_json({"type": "thinking_delta", "text": event.text})
+                elif isinstance(event, ThinkingComplete):
+                    if not state["thinking"]:
+                        state["thinking"] = event.thinking
+                    state["thinking_blocks"].append(
+                        ThinkingBlock(thinking=event.thinking, signature=event.signature)
+                    )
+                elif isinstance(event, TextDelta):
+                    state["text"] += event.text
+                    await websocket.send_json({"type": "text_delta", "text": event.text})
+                elif isinstance(event, ToolCallStart):
+                    if send_tool_events:
+                        await websocket.send_json(
+                            {
+                                "type": "tool_call_start",
+                                "tool_id": event.tool_id,
+                                "tool_name": event.tool_name,
+                            }
+                        )
+                elif isinstance(event, ToolCallComplete):
+                    if send_tool_events:
+                        state["tool_calls"].append(event)
+                elif isinstance(event, StreamEnd):
+                    state["input_tokens"] += event.input_tokens
+                    state["output_tokens"] += event.output_tokens
 
         try:
-            async for event in llm_client.stream_chat(conversation_manager.to_api_messages()):
-                if isinstance(event, ThinkingDelta):
-                    thinking_buf += event.text
-                    await websocket.send_json({"type": "thinking_delta", "text": event.text})
-                elif isinstance(event, TextDelta):
-                    text_buf += event.text
-                    await websocket.send_json({"type": "text_delta", "text": event.text})
-                elif isinstance(event, StreamEnd):
-                    input_tokens = event.input_tokens
-                    output_tokens = event.output_tokens
+            await run_stream(first_state, registry.get_schemas(protocol), True)
+            tool_calls: list[ToolCallComplete] = first_state["tool_calls"]
 
-            if text_buf:
-                conversation_manager.add_assistant_message(text_buf, thinking_buf or None)
-            else:
-                conversation_manager.pop_last_if_user()
+            if not tool_calls:
+                if first_state["text"]:
+                    conversation_manager.add_assistant_message(
+                        first_state["text"],
+                        first_state["thinking"] or None,
+                        thinking_blocks=first_state["thinking_blocks"],
+                    )
+                    assistant_saved = True
+                else:
+                    conversation_manager.rollback_to(checkpoint)
+                await websocket.send_json(
+                    {
+                        "type": "done",
+                        "usage": {
+                            "input_tokens": first_state["input_tokens"],
+                            "output_tokens": first_state["output_tokens"],
+                        },
+                        "cancelled": False,
+                    }
+                )
+                return
+
+            tool_uses = [
+                ToolUseBlock(
+                    tool_use_id=call.tool_id,
+                    tool_name=call.tool_name,
+                    arguments=call.arguments,
+                )
+                for call in tool_calls
+            ]
+            conversation_manager.add_assistant_message(
+                first_state["text"],
+                first_state["thinking"] or None,
+                tool_uses=tool_uses,
+                thinking_blocks=first_state["thinking_blocks"],
+            )
+            tool_assistant_saved = True
+            phase = "tools"
+
+            result_blocks: list[ToolResultBlock] = []
+            for call in tool_calls:
+                await websocket.send_json(
+                    {
+                        "type": "tool_use",
+                        "tool_id": call.tool_id,
+                        "tool_name": call.tool_name,
+                        "arguments": call.arguments,
+                    }
+                )
+                if call.parse_error:
+                    result = ToolResult(
+                        output=f"Error: invalid tool arguments JSON: {call.parse_error}",
+                        is_error=True,
+                    )
+                else:
+                    result = await registry.execute_tool(call.tool_name, call.arguments)
+                result_blocks.append(
+                    ToolResultBlock(
+                        tool_use_id=call.tool_id,
+                        tool_name=call.tool_name,
+                        content=result.output,
+                        is_error=result.is_error,
+                    )
+                )
+                await websocket.send_json(
+                    {
+                        "type": "tool_result",
+                        "tool_id": call.tool_id,
+                        "tool_name": call.tool_name,
+                        "output": result.output,
+                        "is_error": result.is_error,
+                    }
+                )
+
+            conversation_manager.add_tool_results_message(result_blocks)
+            phase = "second"
+
+            await run_stream(second_state, None, send_tool_events=False)
+
+            final_text = second_state["text"] or "(工具已执行完成)"
+            conversation_manager.add_assistant_message(
+                final_text,
+                second_state["thinking"] or None,
+                thinking_blocks=second_state["thinking_blocks"],
+            )
+            assistant_saved = True
 
             await websocket.send_json(
                 {
                     "type": "done",
-                    "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+                    "usage": {
+                        "input_tokens": first_state["input_tokens"]
+                        + second_state["input_tokens"],
+                        "output_tokens": first_state["output_tokens"]
+                        + second_state["output_tokens"],
+                    },
                     "cancelled": False,
                 }
             )
         except asyncio.CancelledError:
-            if text_buf:
-                conversation_manager.add_assistant_message(text_buf, thinking_buf or None)
+            if assistant_saved:
+                pass
+            elif phase == "second" and second_state["text"]:
+                conversation_manager.add_assistant_message(
+                    second_state["text"],
+                    second_state["thinking"] or None,
+                    thinking_blocks=second_state["thinking_blocks"],
+                )
+            elif phase == "first" and first_state["text"] and not tool_assistant_saved:
+                conversation_manager.add_assistant_message(
+                    first_state["text"],
+                    first_state["thinking"] or None,
+                    thinking_blocks=first_state["thinking_blocks"],
+                )
             else:
-                conversation_manager.pop_last_if_user()
+                conversation_manager.rollback_to(checkpoint)
             with contextlib.suppress(Exception):
                 await websocket.send_json(
                     {
@@ -152,10 +325,22 @@ def create_app(
                 )
             raise
         except Exception as exc:  # noqa: BLE001 - 单轮失败不能拖垮服务
-            if text_buf:
-                conversation_manager.add_assistant_message(text_buf, thinking_buf or None)
+            if assistant_saved:
+                pass
+            elif phase == "second" and second_state["text"]:
+                conversation_manager.add_assistant_message(
+                    second_state["text"],
+                    second_state["thinking"] or None,
+                    thinking_blocks=second_state["thinking_blocks"],
+                )
+            elif phase == "first" and first_state["text"] and not tool_assistant_saved:
+                conversation_manager.add_assistant_message(
+                    first_state["text"],
+                    first_state["thinking"] or None,
+                    thinking_blocks=first_state["thinking_blocks"],
+                )
             else:
-                conversation_manager.pop_last_if_user()
+                conversation_manager.rollback_to(checkpoint)
             with contextlib.suppress(Exception):
                 await websocket.send_json({"type": "error", "message": str(exc)})
         finally:

@@ -223,6 +223,81 @@
       line-height: 1.55;
     }
 
+    .tool-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    details.tool-card {
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #f8fafc;
+      font-size: 13px;
+    }
+
+    details.tool-card summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      list-style: none;
+      font-weight: 600;
+      color: #334155;
+    }
+
+    details.tool-card summary::-webkit-details-marker { display: none; }
+    details.tool-card summary::before { content: "▸ "; color: var(--muted); }
+    details.tool-card[open] summary::before { content: "▾ "; }
+
+    .tool-name {
+      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    }
+
+    .tool-badge {
+      margin-left: auto;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      color: #475569;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .tool-badge.success { background: #dcfce7; color: #166534; }
+    .tool-badge.error { background: #fee2e2; color: #991b1b; }
+
+    .tool-body {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-top: 8px;
+    }
+
+    .tool-section-title {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .tool-args,
+    .tool-output {
+      margin: 0;
+      max-height: 180px;
+      overflow: auto;
+      padding: 8px;
+      border-radius: 8px;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
     .composer {
       flex: 0 0 auto;
       display: flex;
@@ -474,7 +549,98 @@
       return details;
     }
 
-    function appendMessage(role, content, thinking) {
+    function formatJson(value) {
+      try {
+        return JSON.stringify(value, null, 2);
+      } catch (_) {
+        return String(value);
+      }
+    }
+
+    function setToolStatus(card, status) {
+      const badge = card.querySelector(".tool-badge");
+      if (!badge) return;
+      badge.classList.remove("success", "error");
+      if (status === "success") {
+        badge.textContent = "成功";
+        badge.classList.add("success");
+      } else if (status === "error") {
+        badge.textContent = "失败";
+        badge.classList.add("error");
+      } else {
+        badge.textContent = "执行中";
+      }
+    }
+
+    function createToolCard(toolId, toolName) {
+      const details = document.createElement("details");
+      details.className = "tool-card";
+      details.dataset.toolId = toolId || "";
+
+      const summary = document.createElement("summary");
+      const nameEl = document.createElement("span");
+      nameEl.className = "tool-name";
+      nameEl.textContent = toolName || "tool";
+      const badge = document.createElement("span");
+      badge.className = "tool-badge";
+      badge.textContent = "执行中";
+      summary.appendChild(nameEl);
+      summary.appendChild(badge);
+
+      const body = document.createElement("div");
+      body.className = "tool-body";
+
+      const argsTitle = document.createElement("div");
+      argsTitle.className = "tool-section-title";
+      argsTitle.textContent = "参数";
+      const argsEl = document.createElement("pre");
+      argsEl.className = "tool-args";
+      argsEl.textContent = "{}";
+
+      const outputTitle = document.createElement("div");
+      outputTitle.className = "tool-section-title";
+      outputTitle.textContent = "结果";
+      const outputEl = document.createElement("pre");
+      outputEl.className = "tool-output";
+      outputEl.textContent = "执行中…";
+
+      body.appendChild(argsTitle);
+      body.appendChild(argsEl);
+      body.appendChild(outputTitle);
+      body.appendChild(outputEl);
+      details.appendChild(summary);
+      details.appendChild(body);
+      return details;
+    }
+
+    function updateToolCard(card, toolName, args, output, status) {
+      if (toolName) {
+        const nameEl = card.querySelector(".tool-name");
+        if (nameEl) nameEl.textContent = toolName;
+      }
+      if (args !== undefined) {
+        const argsEl = card.querySelector(".tool-args");
+        if (argsEl) argsEl.textContent = formatJson(args);
+      }
+      if (output !== undefined) {
+        const outputEl = card.querySelector(".tool-output");
+        if (outputEl) outputEl.textContent = output || "(no output)";
+      }
+      if (status) setToolStatus(card, status);
+    }
+
+    function getOrCreateToolCard(toolId, toolName) {
+      ensureAssistantBubble();
+      let card = streamState.cards.get(toolId);
+      if (card && card.isConnected) return card;
+      card = createToolCard(toolId, toolName);
+      streamState.toolsEl.appendChild(card);
+      streamState.cards.set(toolId, card);
+      scrollToBottom();
+      return card;
+    }
+
+    function appendMessage(role, content, thinking, toolUses) {
       const wrapper = document.createElement("div");
       wrapper.className = "message " + role;
 
@@ -493,6 +659,24 @@
         contentEl.innerHTML = renderMarkdown(content || "");
       }
       bubble.appendChild(contentEl);
+
+      if (role === "assistant" && toolUses && toolUses.length) {
+        const toolsEl = document.createElement("div");
+        toolsEl.className = "tool-list";
+        toolUses.forEach((toolUse) => {
+          const card = createToolCard(toolUse.tool_use_id, toolUse.tool_name);
+          updateToolCard(
+            card,
+            toolUse.tool_name,
+            toolUse.arguments,
+            "等待执行…",
+            "running"
+          );
+          toolsEl.appendChild(card);
+        });
+        bubble.appendChild(toolsEl);
+      }
+
       wrapper.appendChild(bubble);
       messagesEl.appendChild(wrapper);
       return wrapper;
@@ -501,9 +685,47 @@
     function renderHistory(messages) {
       messagesEl.innerHTML = "";
       streamState = null;
+      const cards = new Map();
+
       (messages || []).forEach((message) => {
-        appendMessage(message.role, message.content, message.thinking);
+        if (
+          message.role === "user" &&
+          message.tool_results &&
+          message.tool_results.length
+        ) {
+          message.tool_results.forEach((result) => {
+            const card = cards.get(result.tool_use_id);
+            if (card) {
+              updateToolCard(
+                card,
+                result.tool_name,
+                undefined,
+                result.content,
+                result.is_error ? "error" : "success"
+              );
+            }
+          });
+          if (message.content) {
+            appendMessage("user", message.content, null, null);
+          }
+          return;
+        }
+
+        const el = appendMessage(
+          message.role,
+          message.content,
+          message.thinking,
+          message.tool_uses
+        );
+        if (message.role === "assistant" && message.tool_uses) {
+          const cardEls = el.querySelectorAll(".tool-card");
+          message.tool_uses.forEach((toolUse, index) => {
+            const card = cardEls[index];
+            if (card) cards.set(toolUse.tool_use_id, card);
+          });
+        }
       });
+
       scrollToBottom();
     }
 
@@ -518,7 +740,10 @@
 
       const content = document.createElement("div");
       content.className = "content";
+      const tools = document.createElement("div");
+      tools.className = "tool-list";
       bubble.appendChild(content);
+      bubble.appendChild(tools);
       wrapper.appendChild(bubble);
       messagesEl.appendChild(wrapper);
 
@@ -526,6 +751,9 @@
         el: wrapper,
         bubble: bubble,
         content: content,
+        toolsEl: tools,
+        cards: new Map(),
+        afterTools: false,
         details: null,
         thinkingEl: null,
         text: "",
@@ -544,7 +772,7 @@
 
     function finalizeStreaming() {
       if (!streamState) return;
-      if (!streamState.text) {
+      if (!streamState.text && streamState.cards.size === 0) {
         streamState.el.remove();
       }
       streamState = null;
@@ -555,6 +783,9 @@
     function handleEvent(data) {
       switch (data.type) {
         case "thinking_delta":
+          if (streamState && streamState.afterTools) {
+            finalizeStreaming();
+          }
           ensureAssistantBubble();
           ensureThinkingUI();
           streamState.thinking += data.text;
@@ -563,11 +794,39 @@
           break;
 
         case "text_delta":
+          if (streamState && streamState.afterTools) {
+            finalizeStreaming();
+          }
           ensureAssistantBubble();
           streamState.text += data.text;
           streamState.content.innerHTML = renderMarkdown(streamState.text);
           scrollToBottom();
           break;
+
+        case "tool_call_start": {
+          const card = getOrCreateToolCard(data.tool_id, data.tool_name);
+          updateToolCard(card, data.tool_name, undefined, "执行中…", "running");
+          break;
+        }
+
+        case "tool_use": {
+          const card = getOrCreateToolCard(data.tool_id, data.tool_name);
+          updateToolCard(card, data.tool_name, data.arguments, "执行中…", "running");
+          break;
+        }
+
+        case "tool_result": {
+          const card = getOrCreateToolCard(data.tool_id, data.tool_name);
+          streamState.afterTools = true;
+          updateToolCard(
+            card,
+            data.tool_name,
+            undefined,
+            data.output,
+            data.is_error ? "error" : "success"
+          );
+          break;
+        }
 
         case "done":
           finalizeStreaming();

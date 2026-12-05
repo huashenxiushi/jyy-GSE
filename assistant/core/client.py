@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator
 
@@ -12,7 +13,16 @@ import anthropic
 import openai
 
 from assistant.core.config import ConfigError, ProviderConfig
-from assistant.core.events import StreamEnd, StreamEvent, TextDelta, ThinkingDelta
+from assistant.core.events import (
+    StreamEnd,
+    StreamEvent,
+    TextDelta,
+    ThinkingComplete,
+    ThinkingDelta,
+    ToolCallComplete,
+    ToolCallDelta,
+    ToolCallStart,
+)
 
 
 class LLMClient(ABC):
@@ -23,9 +33,12 @@ class LLMClient(ABC):
 
     @abstractmethod
     async def stream_chat(
-        self, messages: list[dict[str, Any]], system_prompt: str = ""
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str = "",
+        tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """流式产出思考增量、正文增量与结束事件。"""
+        """流式产出思考、正文、工具调用与结束事件。"""
         raise NotImplementedError
 
     async def aclose(self) -> None:
@@ -44,7 +57,10 @@ class OpenAIClient(LLMClient):
         )
 
     async def stream_chat(
-        self, messages: list[dict[str, Any]], system_prompt: str = ""
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str = "",
+        tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         request_messages: list[dict[str, Any]] = list(messages)
         if system_prompt:
@@ -53,16 +69,23 @@ class OpenAIClient(LLMClient):
                 *request_messages,
             ]
 
-        stream = await self._client.chat.completions.create(
-            model=self.provider.model,
-            messages=request_messages,
-            stream=True,
-            stream_options={"include_usage": True},
-        )
+        create_kwargs: dict[str, Any] = {
+            "model": self.provider.model,
+            "messages": request_messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if tools:
+            create_kwargs["tools"] = tools
+
+        stream = await self._client.chat.completions.create(**create_kwargs)
 
         input_tokens = 0
         output_tokens = 0
         finish_reason = "stop"
+        reasoning_accum = ""
+        thinking_complete_emitted = False
+        active_calls: dict[int, dict[str, Any]] = {}
 
         async for chunk in stream:
             usage = getattr(chunk, "usage", None)
@@ -82,14 +105,69 @@ class OpenAIClient(LLMClient):
                 model_extra = getattr(delta, "model_extra", None) or {}
                 reasoning = model_extra.get("reasoning_content")
             if reasoning:
+                reasoning_accum += reasoning
                 yield ThinkingDelta(text=reasoning)
 
             content = getattr(delta, "content", None)
             if content:
                 yield TextDelta(text=content)
 
+            for tool_call_delta in getattr(delta, "tool_calls", None) or []:
+                index = getattr(tool_call_delta, "index", 0)
+                function = getattr(tool_call_delta, "function", None)
+                call_id = getattr(tool_call_delta, "id", None)
+                name = getattr(function, "name", None) if function is not None else None
+                arguments = (
+                    getattr(function, "arguments", None) if function is not None else None
+                )
+
+                call = active_calls.setdefault(
+                    index,
+                    {"id": "", "name": "", "args": "", "started": False},
+                )
+                if call_id:
+                    call["id"] = call_id
+                if name:
+                    call["name"] = name
+                if call["name"] and not call["started"]:
+                    call["started"] = True
+                    yield ToolCallStart(tool_id=call["id"], tool_name=call["name"])
+                if arguments:
+                    call["args"] += arguments
+                    yield ToolCallDelta(tool_id=call["id"], text=arguments)
+
             if getattr(choice, "finish_reason", None):
                 finish_reason = choice.finish_reason
+
+            if choice.finish_reason and reasoning_accum and not thinking_complete_emitted:
+                thinking_complete_emitted = True
+                yield ThinkingComplete(thinking=reasoning_accum, signature="")
+
+        if reasoning_accum and not thinking_complete_emitted:
+            yield ThinkingComplete(thinking=reasoning_accum, signature="")
+
+        for index in sorted(active_calls):
+            call = active_calls[index]
+            raw_arguments = call["args"]
+            arguments: dict[str, Any] = {}
+            parse_error: str | None = None
+            if raw_arguments.strip():
+                try:
+                    parsed = json.loads(raw_arguments)
+                except json.JSONDecodeError as exc:
+                    parse_error = str(exc)
+                else:
+                    if isinstance(parsed, dict):
+                        arguments = parsed
+                    else:
+                        parse_error = "arguments must be a JSON object"
+            yield ToolCallComplete(
+                tool_id=call["id"],
+                tool_name=call["name"],
+                arguments=arguments,
+                raw_arguments=raw_arguments,
+                parse_error=parse_error,
+            )
 
         yield StreamEnd(
             input_tokens=input_tokens,
@@ -102,7 +180,7 @@ class OpenAIClient(LLMClient):
 
 
 class AnthropicClient(LLMClient):
-    """Anthropic Messages API 客户端，支持 extended thinking 流。"""
+    """Anthropic Messages API 客户端，支持 extended thinking 与工具调用流。"""
 
     def __init__(self, provider: ProviderConfig, client: Any | None = None) -> None:
         super().__init__(provider)
@@ -112,7 +190,10 @@ class AnthropicClient(LLMClient):
         )
 
     async def stream_chat(
-        self, messages: list[dict[str, Any]], system_prompt: str = ""
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str = "",
+        tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         kwargs: dict[str, Any] = {
             "model": self.provider.model,
@@ -124,16 +205,88 @@ class AnthropicClient(LLMClient):
         if self.provider.thinking:
             kwargs["max_tokens"] = 8192
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": 4096}
+        if tools:
+            kwargs["tools"] = tools
+
+        thinking_accum = ""
+        thinking_signature = ""
+        json_accum = ""
+        current_tool_id = ""
+        current_tool_name = ""
+        current_block_type: str | None = None
 
         async with self._client.messages.stream(**kwargs) as stream:
             async for event in stream:
-                if event.type != "content_block_delta":
-                    continue
-                delta = event.delta
-                if delta.type == "thinking_delta" and getattr(delta, "thinking", ""):
-                    yield ThinkingDelta(text=delta.thinking)
-                elif delta.type == "text_delta" and getattr(delta, "text", ""):
-                    yield TextDelta(text=delta.text)
+                event_type = getattr(event, "type", None)
+
+                if event_type == "content_block_start":
+                    block = getattr(event, "content_block", None)
+                    block_type = getattr(block, "type", None)
+                    current_block_type = block_type
+                    if block_type == "thinking":
+                        thinking_accum = ""
+                        thinking_signature = ""
+                    elif block_type == "tool_use":
+                        current_tool_id = getattr(block, "id", "") or ""
+                        current_tool_name = getattr(block, "name", "") or ""
+                        json_accum = ""
+                        yield ToolCallStart(
+                            tool_id=current_tool_id,
+                            tool_name=current_tool_name,
+                        )
+
+                elif event_type == "content_block_delta":
+                    delta = getattr(event, "delta", None)
+                    delta_type = getattr(delta, "type", None)
+                    if delta_type == "thinking_delta":
+                        text = getattr(delta, "thinking", "")
+                        if text:
+                            thinking_accum += text
+                            yield ThinkingDelta(text=text)
+                    elif delta_type == "signature_delta":
+                        signature = getattr(delta, "signature", "")
+                        if signature:
+                            thinking_signature += signature
+                    elif delta_type == "text_delta":
+                        text = getattr(delta, "text", "")
+                        if text:
+                            yield TextDelta(text=text)
+                    elif delta_type == "input_json_delta":
+                        partial_json = getattr(delta, "partial_json", "")
+                        if partial_json:
+                            json_accum += partial_json
+                            yield ToolCallDelta(
+                                tool_id=current_tool_id,
+                                text=partial_json,
+                            )
+
+                elif event_type == "content_block_stop":
+                    if current_block_type == "thinking":
+                        yield ThinkingComplete(
+                            thinking=thinking_accum,
+                            signature=thinking_signature,
+                        )
+                    elif current_block_type == "tool_use":
+                        arguments: dict[str, Any] = {}
+                        parse_error: str | None = None
+                        if json_accum.strip():
+                            try:
+                                parsed = json.loads(json_accum)
+                            except json.JSONDecodeError as exc:
+                                parse_error = str(exc)
+                            else:
+                                if isinstance(parsed, dict):
+                                    arguments = parsed
+                                else:
+                                    parse_error = "arguments must be a JSON object"
+                        yield ToolCallComplete(
+                            tool_id=current_tool_id,
+                            tool_name=current_tool_name,
+                            arguments=arguments,
+                            raw_arguments=json_accum,
+                            parse_error=parse_error,
+                        )
+                    current_block_type = None
 
             final = await stream.get_final_message()
 

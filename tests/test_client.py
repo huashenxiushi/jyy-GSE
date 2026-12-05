@@ -8,7 +8,15 @@ import pytest
 
 from assistant.core.client import AnthropicClient, LLMClient, OpenAIClient, create_client
 from assistant.core.config import ConfigError, ProviderConfig
-from assistant.core.events import StreamEnd, TextDelta, ThinkingDelta
+from assistant.core.events import (
+    StreamEnd,
+    TextDelta,
+    ThinkingComplete,
+    ThinkingDelta,
+    ToolCallComplete,
+    ToolCallDelta,
+    ToolCallStart,
+)
 
 
 def make_provider(protocol: str = "openai", thinking: bool = False) -> ProviderConfig:
@@ -69,6 +77,21 @@ def make_usage_chunk(prompt_tokens: int, completion_tokens: int):
     return SimpleNamespace(choices=[], usage=usage)
 
 
+def make_openai_tool_chunk(
+    index, call_id=None, name=None, arguments=None, finish_reason=None
+):
+    function = SimpleNamespace(name=name, arguments=arguments)
+    tool_call = SimpleNamespace(index=index, id=call_id, function=function)
+    delta = SimpleNamespace(
+        content=None,
+        reasoning_content=None,
+        model_extra={},
+        tool_calls=[tool_call],
+    )
+    choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
+    return SimpleNamespace(choices=[choice], usage=None)
+
+
 # ---------------------------------------------------------------------------
 # Anthropic 协议 Fake
 # ---------------------------------------------------------------------------
@@ -121,6 +144,17 @@ def make_anthropic_event(delta_type: str, **kwargs):
     return SimpleNamespace(type="content_block_delta", delta=delta)
 
 
+def make_anthropic_block_start(block_type: str, **kwargs):
+    block = SimpleNamespace(type=block_type, **kwargs)
+    return SimpleNamespace(
+        type="content_block_start", index=0, content_block=block
+    )
+
+
+def make_anthropic_block_stop(index: int = 0):
+    return SimpleNamespace(type="content_block_stop", index=index)
+
+
 def make_anthropic_final(input_tokens=7, output_tokens=9, stop_reason="end_turn"):
     return SimpleNamespace(
         usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
@@ -153,7 +187,8 @@ async def test_openai_client_streams_thinking_text_and_usage():
     assert events[0] == ThinkingDelta(text="先想一想")
     assert events[1] == TextDelta(text="你")
     assert events[2] == TextDelta(text="好")
-    assert events[3] == StreamEnd(input_tokens=11, output_tokens=22, finish_reason="stop")
+    assert events[3] == ThinkingComplete(thinking="先想一想", signature="")
+    assert events[4] == StreamEnd(input_tokens=11, output_tokens=22, finish_reason="stop")
 
     kwargs = fake_client.chat.completions.last_kwargs
     assert kwargs["messages"][0] == {"role": "system", "content": "你是助手"}
@@ -188,6 +223,77 @@ async def test_openai_client_omits_system_message_when_prompt_empty():
 
     messages = fake_client.chat.completions.last_kwargs["messages"]
     assert messages == [{"role": "user", "content": "hi"}]
+
+
+async def test_openai_client_parses_interleaved_streaming_tool_calls():
+    chunks = [
+        make_openai_tool_chunk(0, "call_a", "read_file", '{"file'),
+        make_openai_tool_chunk(1, "call_b", "glob", '{"pat'),
+        make_openai_tool_chunk(0, arguments='_path": "a.txt"}'),
+        make_openai_tool_chunk(1, arguments='tern": "*.py"}'),
+        make_openai_chunk(finish_reason="tool_calls"),
+        make_usage_chunk(prompt_tokens=13, completion_tokens=7),
+    ]
+    fake_client = FakeOpenAIClient(chunks)
+    client = OpenAIClient(make_provider(), client=fake_client)
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+
+    events = [
+        event
+        async for event in client.stream_chat(
+            [{"role": "user", "content": "hi"}], tools=tools
+        )
+    ]
+
+    starts = [event for event in events if isinstance(event, ToolCallStart)]
+    deltas = [event for event in events if isinstance(event, ToolCallDelta)]
+    completes = [event for event in events if isinstance(event, ToolCallComplete)]
+
+    assert starts == [
+        ToolCallStart(tool_id="call_a", tool_name="read_file"),
+        ToolCallStart(tool_id="call_b", tool_name="glob"),
+    ]
+    assert [delta.text for delta in deltas] == [
+        '{"file',
+        '{"pat',
+        '_path": "a.txt"}',
+        'tern": "*.py"}',
+    ]
+    assert completes == [
+        ToolCallComplete(
+            tool_id="call_a",
+            tool_name="read_file",
+            arguments={"file_path": "a.txt"},
+            raw_arguments='{"file_path": "a.txt"}',
+        ),
+        ToolCallComplete(
+            tool_id="call_b",
+            tool_name="glob",
+            arguments={"pattern": "*.py"},
+            raw_arguments='{"pattern": "*.py"}',
+        ),
+    ]
+    assert events[-1] == StreamEnd(
+        input_tokens=13, output_tokens=7, finish_reason="tool_calls"
+    )
+    assert fake_client.chat.completions.last_kwargs["tools"] == tools
+
+
+async def test_openai_client_tolerates_broken_tool_arguments_json():
+    chunks = [
+        make_openai_tool_chunk(0, "call_x", "read_file", "not-json"),
+        make_openai_chunk(finish_reason="tool_calls"),
+    ]
+    fake_client = FakeOpenAIClient(chunks)
+    client = OpenAIClient(make_provider(), client=fake_client)
+
+    events = [event async for event in client.stream_chat([{"role": "user", "content": "hi"}])]
+
+    completion = next(event for event in events if isinstance(event, ToolCallComplete))
+    assert completion.arguments == {}
+    assert completion.raw_arguments == "not-json"
+    assert completion.parse_error
+
 
 
 async def test_anthropic_client_streams_thinking_text_and_usage():
@@ -230,6 +336,52 @@ async def test_anthropic_client_enables_extended_thinking():
     assert kwargs["thinking"] == {"type": "enabled", "budget_tokens": 4096}
     assert streamed[0] == ThinkingDelta(text="思考中")
     assert streamed[-1].finish_reason == "max_tokens"
+
+
+async def test_anthropic_client_parses_thinking_signature_and_tool_use():
+    events = [
+        make_anthropic_block_start("thinking"),
+        make_anthropic_event("thinking_delta", thinking="先分析"),
+        make_anthropic_event("signature_delta", signature="sig-1"),
+        make_anthropic_block_stop(),
+        make_anthropic_block_start("text"),
+        make_anthropic_event("text_delta", text="我来读"),
+        make_anthropic_block_stop(),
+        make_anthropic_block_start("tool_use", id="tool_1", name="read_file"),
+        make_anthropic_event("input_json_delta", partial_json='{"file_path": '),
+        make_anthropic_event("input_json_delta", partial_json='"a.txt"}'),
+        make_anthropic_block_stop(),
+    ]
+    fake_client = FakeAnthropicClient(
+        events, make_anthropic_final(stop_reason="tool_use")
+    )
+    client = AnthropicClient(make_provider("anthropic"), client=fake_client)
+    tools = [{"name": "read_file", "description": "read", "input_schema": {}}]
+
+    streamed = [
+        event
+        async for event in client.stream_chat(
+            [{"role": "user", "content": "hi"}], tools=tools
+        )
+    ]
+
+    assert streamed == [
+        ThinkingDelta(text="先分析"),
+        ThinkingComplete(thinking="先分析", signature="sig-1"),
+        TextDelta(text="我来读"),
+        ToolCallStart(tool_id="tool_1", tool_name="read_file"),
+        ToolCallDelta(tool_id="tool_1", text='{"file_path": '),
+        ToolCallDelta(tool_id="tool_1", text='"a.txt"}'),
+        ToolCallComplete(
+            tool_id="tool_1",
+            tool_name="read_file",
+            arguments={"file_path": "a.txt"},
+            raw_arguments='{"file_path": "a.txt"}',
+        ),
+        StreamEnd(input_tokens=7, output_tokens=9, finish_reason="tool_use"),
+    ]
+    assert fake_client.messages.last_kwargs["tools"] == tools
+
 
 
 def test_create_client_returns_matching_implementation():
