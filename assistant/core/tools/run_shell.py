@@ -9,6 +9,7 @@ from typing import cast
 
 from pydantic import BaseModel, Field
 
+from assistant.core.permissions.os_sandbox import OSSandbox, SandboxConfig
 from assistant.core.tools.base import Tool, ToolResult
 
 
@@ -28,8 +29,26 @@ class RunShellTool(Tool):
     category = "command"
     is_concurrency_safe = False
 
+    def __init__(
+        self,
+        work_dir=None,
+        os_sandbox: OSSandbox | None = None,
+        sandbox_config: SandboxConfig | None = None,
+    ) -> None:
+        super().__init__(work_dir)
+        self.os_sandbox = os_sandbox
+        self.sandbox_config = sandbox_config or SandboxConfig()
+
     async def execute(self, params: BaseModel) -> ToolResult:
         params = cast(RunShellParams, params)
+        command = params.command
+        if (
+            self.os_sandbox is not None
+            and sys.platform != "win32"
+            and self.os_sandbox.available()
+        ):
+            command = self.os_sandbox.wrap(command, self.sandbox_config)
+
         if sys.platform == "win32":
             prefix = (
                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -40,10 +59,10 @@ class RunShellTool(Tool):
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                prefix + params.command,
+                prefix + command,
             ]
         else:
-            args = ["bash", "-lc", params.command]
+            args = ["bash", "-lc", command]
 
         try:
             process = await asyncio.create_subprocess_exec(

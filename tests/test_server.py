@@ -21,6 +21,7 @@ from assistant.core.events import (
     ToolCallDelta,
     ToolCallStart,
 )
+from assistant.core.permissions.checker import create_default_checker
 from assistant.core.tools.registry import create_default_registry
 from assistant.server.app import create_app
 
@@ -131,6 +132,10 @@ def build_client(tmp_path):
             client_factory=factory,
             tool_registry=create_default_registry(tmp_path),
             sessions_dir=tmp_path / "sessions",
+            permission_checker=create_default_checker(
+                tmp_path,
+                user_rules_path=tmp_path / "user-permissions.yaml",
+            ),
         )
         return app, created
 
@@ -660,3 +665,252 @@ def test_multiple_websocket_clients_receive_broadcast(build_client):
         ]
         assert first_events[0] == {"type": "text_delta", "text": "广播"}
         assert second_events[0] == {"type": "text_delta", "text": "广播"}
+
+
+def make_write_responses(file_path: str = "hello.txt", content: str = "hello"):
+    return [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": file_path, "content": content},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已写入"), StreamEnd()],
+    ]
+
+
+def receive_until_type(websocket, target: str) -> list[dict]:
+    events = []
+    while True:
+        message = websocket.receive_json()
+        events.append(message)
+        if message["type"] == target:
+            return events
+
+
+def test_approval_request_is_visible_in_state_and_rest_approve(
+    build_client, tmp_path
+):
+    app, _ = build_client(responses=make_write_responses())
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "创建 hello.txt"})
+            events = receive_until_type(websocket, "approval_request")
+            approval = events[-1]
+
+            assert approval["tool_name"] == "write_file"
+            assert approval["arguments"]["file_path"] == "hello.txt"
+            assert approval["allow_persist"] is True
+            assert approval["description"]
+            assert approval["reason"]
+
+            state = client.get("/api/state").json()
+            assert state["running"] is True
+            assert len(state["pending_approvals"]) == 1
+            assert (
+                state["pending_approvals"][0]["request_id"]
+                == approval["request_id"]
+            )
+
+            response = client.post(
+                f"/api/approvals/{approval['request_id']}",
+                json={"action": "allow_once"},
+            )
+            assert response.status_code == 200
+            assert response.json()["action"] == "allow_once"
+
+            events.extend(receive_until_type(websocket, "done"))
+
+        types = [event["type"] for event in events]
+        assert "approval_resolved" in types
+        assert "tool_result" in types
+        assert types[-1] == "done"
+        assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "hello"
+        assert client.get("/api/state").json()["pending_approvals"] == []
+
+
+def test_rest_approval_can_edit_arguments(build_client, tmp_path):
+    app, _ = build_client(responses=make_write_responses())
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "写草稿"})
+            events = receive_until_type(websocket, "approval_request")
+            approval = events[-1]
+
+            response = client.post(
+                f"/api/approvals/{approval['request_id']}",
+                json={
+                    "action": "allow_once",
+                    "updated_arguments": {
+                        "file_path": "edited.txt",
+                        "content": "edited content",
+                    },
+                    "feedback": "改好了",
+                },
+            )
+            assert response.status_code == 200
+            events.extend(receive_until_type(websocket, "done"))
+
+        assert (tmp_path / "edited.txt").read_text(encoding="utf-8") == (
+            "edited content"
+        )
+        tool_result = next(
+            event for event in events if event["type"] == "tool_result"
+        )
+        assert tool_result["is_error"] is False
+        assert "User note" in tool_result["output"]
+
+
+def test_deny_approval_feeds_feedback_back_to_model(build_client, tmp_path):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "protected.txt", "content": "bad"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="好的，我改用只读方案"), StreamEnd()],
+    ]
+    app, _ = build_client(responses=responses)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "改文件"})
+            events = receive_until_type(websocket, "approval_request")
+            approval = events[-1]
+
+            websocket.send_json(
+                {
+                    "type": "approval_response",
+                    "request_id": approval["request_id"],
+                    "action": "deny",
+                    "feedback": "不要修改这个文件",
+                }
+            )
+            events.extend(receive_until_type(websocket, "done"))
+
+        tool_result = next(
+            event for event in events if event["type"] == "tool_result"
+        )
+        assert tool_result["is_error"] is True
+        assert "User denied" in tool_result["output"]
+        assert "不要修改这个文件" in tool_result["output"]
+        assert not (tmp_path / "protected.txt").exists()
+
+        history = client.get("/api/history").json()["messages"]
+        assert history[-1]["content"] == "好的，我改用只读方案"
+
+
+def test_pending_approval_survives_disconnect_and_can_be_resolved_after(
+    build_client, tmp_path
+):
+    app, _ = build_client(responses=make_write_responses())
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "创建文件"})
+            events = receive_until_type(websocket, "approval_request")
+            approval = events[-1]
+
+        # 模拟手机锁屏断线后重连：待审批项仍应在 state 中。
+        state = client.get("/api/state").json()
+        assert state["running"] is True
+        assert state["pending_approvals"][0]["request_id"] == approval["request_id"]
+
+        response = client.post(
+            f"/api/approvals/{approval['request_id']}",
+            json={"action": "allow_once"},
+        )
+        assert response.status_code == 200
+
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            state = client.get("/api/state").json()
+            if not state["running"] and len(state["messages"]) >= 4:
+                break
+            time.sleep(0.02)
+
+        assert state["running"] is False
+        assert state["pending_approvals"] == []
+        assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "hello"
+        assert state["messages"][-1]["content"] == "已写入"
+
+
+def test_approval_endpoint_rejects_unknown_and_duplicate(build_client):
+    app, _ = build_client(responses=make_write_responses())
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "创建文件"})
+            events = receive_until_type(websocket, "approval_request")
+            request_id = events[-1]["request_id"]
+
+            missing = client.post(
+                "/api/approvals/not-exist", json={"action": "allow_once"}
+            )
+            assert missing.status_code == 404
+
+            first = client.post(
+                f"/api/approvals/{request_id}", json={"action": "allow_once"}
+            )
+            assert first.status_code == 200
+            duplicate = client.post(
+                f"/api/approvals/{request_id}", json={"action": "allow_once"}
+            )
+            assert duplicate.status_code == 409
+
+            receive_until_type(websocket, "done")
+
+
+def test_new_session_clears_session_allows(build_client):
+    app, _ = build_client(responses=make_write_responses())
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "创建文件"})
+            events = receive_until_type(websocket, "approval_request")
+            request_id = events[-1]["request_id"]
+
+            response = client.post(
+                f"/api/approvals/{request_id}",
+                json={"action": "allow_session"},
+            )
+            assert response.status_code == 200
+            receive_until_type(websocket, "done")
+
+        rules = client.get("/api/permissions/rules").json()
+        assert rules["session_allows"] == [
+            {"tool_name": "write_file", "pattern": "hello.txt"}
+        ]
+
+        assert client.post("/api/sessions").status_code == 200
+        rules = client.get("/api/permissions/rules").json()
+        assert rules["session_allows"] == []
+
+
+def test_permissions_rules_endpoint_and_four_modes(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        data = client.get("/api/permissions/rules").json()
+        assert data["rules"] == []
+        assert data["session_allows"] == []
+
+        for mode in [
+            "plan",
+            "default",
+            "accept_edits",
+            "bypass",
+        ]:
+            response = client.post("/api/mode", json={"mode": mode})
+            assert response.status_code == 200
+            assert response.json() == {"mode": mode}
+            assert client.get("/api/state").json()["mode"] == mode
+
+        assert client.post("/api/mode", json={"mode": "strict"}).status_code == 422
+        assert client.post("/api/mode", json={"mode": "invalid"}).status_code == 422

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any, cast
 
 from pydantic import BaseModel
@@ -22,17 +23,21 @@ from assistant.core.conversation import ConversationManager
 from assistant.core.events import (
     AgentError,
     AgentLoopComplete,
+    AgentPermissionRequest,
     AgentTextDelta,
     AgentToolCallStart,
     AgentToolResult,
     AgentToolUse,
     AgentTurnComplete,
+    ApprovalDecision,
     StreamEnd,
     StreamEvent,
     TextDelta,
     ToolCallComplete,
     ToolCallStart,
 )
+from assistant.core.permissions.checker import create_default_checker
+from assistant.core.permissions.modes import PermissionMode
 from assistant.core.tools.base import Tool, ToolResult
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 
@@ -445,3 +450,249 @@ async def test_plan_mode_blocks_write_tool(tmp_path):
     assert result.is_error is True
     assert "not allowed in plan mode" in result.output
     assert not target.exists()
+
+
+async def _run_with_decisions(
+    agent: Agent,
+    conversation: ConversationManager,
+    decisions: list[ApprovalDecision],
+) -> list:
+    events = []
+    index = 0
+    async for event in agent.run(conversation):
+        events.append(event)
+        if isinstance(event, AgentPermissionRequest):
+            decision = decisions[index]
+            index += 1
+            event.future.set_result(decision)
+    return events
+
+
+def _make_permission_agent(tmp_path, responses, mode="default"):
+    registry = create_default_registry(tmp_path)
+    checker = create_default_checker(
+        tmp_path,
+        mode=PermissionMode(mode),
+        user_rules_path=tmp_path / "user-permissions.yaml",
+    )
+    client = ScriptedClient(make_provider(), responses)
+    agent = Agent(
+        client,
+        registry,
+        "openai",
+        mode=mode,
+        permission_checker=checker,
+    )
+    return agent, client, checker
+
+
+async def test_hitl_allow_once_executes_write_tool(tmp_path):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "hello.txt", "content": "hello"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已写入"), StreamEnd()],
+    ]
+    agent, _client, _checker = _make_permission_agent(tmp_path, responses)
+    conversation = make_conversation("创建文件")
+
+    events = await _run_with_decisions(
+        agent,
+        conversation,
+        [ApprovalDecision(action="allow_once")],
+    )
+
+    requests = [
+        event for event in events if isinstance(event, AgentPermissionRequest)
+    ]
+    assert len(requests) == 1
+    assert requests[0].tool_name == "write_file"
+    assert requests[0].arguments["file_path"] == "hello.txt"
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "hello"
+
+    result = next(event for event in events if isinstance(event, AgentToolResult))
+    assert result.is_error is False
+    assert isinstance(events[-1], AgentLoopComplete)
+    assert events[-1].stop_reason == "completed"
+
+
+async def test_hitl_updated_arguments_are_used(tmp_path):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "draft.txt", "content": "original"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已按修改写入"), StreamEnd()],
+    ]
+    agent, _client, _checker = _make_permission_agent(tmp_path, responses)
+    conversation = make_conversation("写草稿")
+
+    await _run_with_decisions(
+        agent,
+        conversation,
+        [
+            ApprovalDecision(
+                action="allow_once",
+                updated_arguments={
+                    "file_path": "draft.txt",
+                    "content": "edited from mobile",
+                },
+            )
+        ],
+    )
+
+    assert (tmp_path / "draft.txt").read_text(encoding="utf-8") == (
+        "edited from mobile"
+    )
+
+
+async def test_hitl_updated_arguments_recheck_blocks_outside_write(tmp_path):
+    outside = Path(tmp_path.anchor) / "outside-hitl.txt"
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "inside.txt", "content": "safe"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已取消越权写入"), StreamEnd()],
+    ]
+    agent, _client, _checker = _make_permission_agent(tmp_path, responses)
+    conversation = make_conversation("写文件")
+
+    events = await _run_with_decisions(
+        agent,
+        conversation,
+        [
+            ApprovalDecision(
+                action="allow_once",
+                updated_arguments={
+                    "file_path": str(outside),
+                    "content": "escape",
+                },
+            )
+        ],
+    )
+
+    result = next(event for event in events if isinstance(event, AgentToolResult))
+    assert result.is_error is True
+    assert "Permission denied" in result.output
+    assert not outside.exists()
+
+
+async def test_hitl_updated_arguments_recheck_blocks_dangerous_command(tmp_path):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "run_shell",
+                {"command": "echo hello"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已拦截危险改动"), StreamEnd()],
+    ]
+    agent, _client, _checker = _make_permission_agent(tmp_path, responses)
+    conversation = make_conversation("执行命令")
+
+    events = await _run_with_decisions(
+        agent,
+        conversation,
+        [
+            ApprovalDecision(
+                action="allow_once",
+                updated_arguments={"command": "rm -rf /"},
+            )
+        ],
+    )
+
+    result = next(event for event in events if isinstance(event, AgentToolResult))
+    assert result.is_error is True
+    assert "Permission denied" in result.output
+
+
+async def test_hitl_deny_feedback_keeps_loop_running(tmp_path):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "protected.txt", "content": "bad"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="好的，我改用只读方案"), StreamEnd()],
+    ]
+    agent, client, _checker = _make_permission_agent(tmp_path, responses)
+    conversation = make_conversation("改文件")
+
+    events = await _run_with_decisions(
+        agent,
+        conversation,
+        [ApprovalDecision(action="deny", feedback="不要修改这个文件")],
+    )
+
+    result = next(event for event in events if isinstance(event, AgentToolResult))
+    assert result.is_error is True
+    assert "User denied" in result.output
+    assert "不要修改这个文件" in result.output
+    assert not (tmp_path / "protected.txt").exists()
+    assert len(client.calls) == 2
+    assert isinstance(events[-1], AgentLoopComplete)
+    assert events[-1].stop_reason == "completed"
+
+    tool_result_message = conversation.get_messages()[2]
+    assert tool_result_message.tool_results[0].content.endswith(
+        "不要修改这个文件"
+    )
+
+
+async def test_hitl_allow_session_skips_second_request(tmp_path):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "same.txt", "content": "one"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [
+            ToolCallComplete(
+                "call_2",
+                "write_file",
+                {"file_path": "same.txt", "content": "two"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="两次都写入完成"), StreamEnd()],
+    ]
+    agent, client, checker = _make_permission_agent(tmp_path, responses)
+    conversation = make_conversation("连续写两次")
+
+    events = await _run_with_decisions(
+        agent,
+        conversation,
+        [ApprovalDecision(action="allow_session")],
+    )
+
+    requests = [
+        event for event in events if isinstance(event, AgentPermissionRequest)
+    ]
+    assert len(requests) == 1
+    assert len(client.calls) == 3
+    assert (tmp_path / "same.txt").read_text(encoding="utf-8") == "two"
+    assert checker.session_allows == [
+        {"tool_name": "write_file", "pattern": "same.txt"}
+    ]

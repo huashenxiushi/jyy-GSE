@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -20,12 +21,14 @@ from assistant.core.events import (
     AgentError,
     AgentEvent,
     AgentLoopComplete,
+    AgentPermissionRequest,
     AgentTextDelta,
     AgentThinkingDelta,
     AgentToolCallStart,
     AgentToolResult,
     AgentToolUse,
     AgentTurnComplete,
+    ApprovalDecision,
     StreamEnd,
     StreamEvent,
     TextDelta,
@@ -35,10 +38,12 @@ from assistant.core.events import (
     ToolCallDelta,
     ToolCallStart,
 )
+from assistant.core.permissions.checker import PermissionChecker
+from assistant.core.permissions.modes import PermissionMode
 from assistant.core.tools.base import ToolResult
 from assistant.core.tools.registry import ToolRegistry
 
-AgentMode = Literal["default", "plan"]
+AgentMode = Literal["plan", "default", "accept_edits", "bypass"]
 EffortLevel = Literal["low", "medium", "high"]
 
 EFFORT_MAX_ITERATIONS: dict[EffortLevel, int] = {
@@ -116,6 +121,7 @@ class ToolBatch:
 def partition_tool_calls(
     tool_calls: list[ToolCallComplete],
     registry: ToolRegistry,
+    permission_checker: PermissionChecker | None = None,
 ) -> list[ToolBatch]:
     """按安全性把工具调用拆成批次，同时严守原始调用顺序。"""
     batches: list[ToolBatch] = []
@@ -128,6 +134,10 @@ def partition_tool_calls(
             and tool.is_concurrency_safe
             and call.parse_error is None
         )
+        if is_safe and permission_checker is not None:
+            # 需要审批或会被拒绝的调用必须串行，避免多个审批弹窗同时出现。
+            is_safe = permission_checker.check(tool, call.arguments).effect == "allow"
+
         if is_safe:
             concurrent_calls.append(call)
             continue
@@ -162,6 +172,7 @@ class Agent:
         mode: AgentMode = "default",
         max_iterations: int | None = None,
         on_message: Callable[[Message], None] | None = None,
+        permission_checker: PermissionChecker | None = None,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -169,6 +180,7 @@ class Agent:
         self.mode = mode
         self.max_iterations = max_iterations
         self.on_message = on_message
+        self.permission_checker = permission_checker
 
     def _notify(self, message: Message) -> None:
         if self.on_message is not None:
@@ -211,6 +223,7 @@ class Agent:
         self,
         call: ToolCallComplete,
         mode: AgentMode,
+        arguments: dict[str, Any] | None = None,
     ) -> tuple[ToolResult, float]:
         start = time.perf_counter()
         if call.parse_error:
@@ -230,9 +243,105 @@ class Agent:
             else:
                 result = await self.registry.execute_tool(
                     call.tool_name,
-                    call.arguments,
+                    call.arguments if arguments is None else arguments,
                 )
         return result, time.perf_counter() - start
+
+    async def _execute_with_permission(
+        self,
+        call: ToolCallComplete,
+        mode: AgentMode,
+    ) -> AsyncIterator[AgentPermissionRequest | tuple[ToolResult, float]]:
+        """执行前做权限检查；需要审批时产出请求并挂起等待上层解决。"""
+        checker = self.permission_checker
+        tool = self.registry.get(call.tool_name)
+        if checker is None or tool is None or call.parse_error:
+            yield await self._execute_one(call, mode)
+            return
+
+        decision = checker.check(tool, call.arguments)
+        if decision.effect == "deny":
+            yield (
+                ToolResult(
+                    output=(
+                        f"Permission denied ({decision.layer}): "
+                        f"{decision.reason}"
+                    ),
+                    is_error=True,
+                ),
+                0.0,
+            )
+            return
+
+        if decision.effect == "ask":
+            future: asyncio.Future[ApprovalDecision] = (
+                asyncio.get_running_loop().create_future()
+            )
+            yield AgentPermissionRequest(
+                request_id=uuid.uuid4().hex,
+                tool_id=call.tool_id,
+                tool_name=call.tool_name,
+                arguments=call.arguments,
+                description=checker.describe_action(
+                    call.tool_name, call.arguments
+                ),
+                reason=decision.reason,
+                allow_persist=decision.allow_persist,
+                future=future,
+            )
+            approval = await future
+
+            if approval.action == "deny":
+                denied = f"User denied tool '{call.tool_name}'"
+                if approval.feedback:
+                    denied += f": {approval.feedback}"
+                yield ToolResult(output=denied, is_error=True), 0.0
+                return
+
+            arguments = call.arguments
+            if approval.updated_arguments is not None:
+                arguments = approval.updated_arguments
+                violation = checker.recheck_updated_arguments(tool, arguments)
+                if violation is not None:
+                    yield (
+                        ToolResult(
+                            output=(
+                                "Permission denied (updated arguments): "
+                                f"{violation}"
+                            ),
+                            is_error=True,
+                        ),
+                        0.0,
+                    )
+                    return
+
+            pattern = checker.build_approval_pattern(
+                call.tool_name, arguments
+            )
+            if approval.action == "allow_session" and decision.allow_persist:
+                checker.add_session_allow(call.tool_name, pattern)
+            elif approval.action == "allow_always" and decision.allow_persist:
+                checker.add_permanent_allow(call.tool_name, pattern)
+
+            result, elapsed = await self._execute_one(
+                call,
+                mode,
+                arguments=arguments,
+            )
+            notes: list[str] = []
+            if approval.updated_arguments is not None:
+                notes.append("用户修改了工具参数后批准")
+            if approval.feedback:
+                notes.append(approval.feedback)
+            if notes:
+                result = ToolResult(
+                    output=f"{result.output}\n\n[User note: {'; '.join(notes)}]",
+                    is_error=result.is_error,
+                )
+            yield result, elapsed
+            return
+
+        yield await self._execute_one(call, mode)
 
     async def run(
         self,
@@ -245,6 +354,8 @@ class Agent:
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[AgentEvent]:
         effective_mode = mode or self.mode
+        if self.permission_checker is not None:
+            self.permission_checker.mode = PermissionMode(effective_mode)
         limit = (
             max_iterations
             or self.max_iterations
@@ -370,7 +481,11 @@ class Agent:
             tool_rounds += 1
 
             all_calls = list(response.tool_calls)
-            batches = partition_tool_calls(all_calls, self.registry)
+            batches = partition_tool_calls(
+                all_calls,
+                self.registry,
+                self.permission_checker,
+            )
             result_blocks: list[ToolResultBlock] = []
             processed = 0
             cancelled = False
@@ -425,17 +540,31 @@ class Agent:
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                         break
+                    outcome: tuple[ToolResult, float] | None = None
                     try:
-                        result, elapsed = await self._execute_one(
+                        async for item in self._execute_with_permission(
                             call,
                             effective_mode,
-                        )
+                        ):
+                            if isinstance(item, AgentPermissionRequest):
+                                yield item
+                            else:
+                                outcome = item
                     except asyncio.CancelledError:
                         for remaining in all_calls[processed:]:
                             result_blocks.append(_interrupted_result(remaining))
                         message = conversation.add_tool_results_message(result_blocks)
                         self._notify(message)
                         raise
+                    if outcome is None:
+                        outcome = (
+                            ToolResult(
+                                output=INTERRUPTED_TOOL_OUTPUT,
+                                is_error=True,
+                            ),
+                            0.0,
+                        )
+                    result, elapsed = outcome
                     result_blocks.append(
                         ToolResultBlock(
                             tool_use_id=call.tool_id,

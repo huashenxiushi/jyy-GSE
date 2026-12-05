@@ -50,6 +50,7 @@ class Tool(ABC):
     category: ToolCategory = "read"
     is_concurrency_safe: bool = False
     should_defer: bool = False  # 预留给 Step 10 MCP 工具延迟加载
+    requires_approval: bool = False  # 不可逆外部操作必须人工确认（Step 6/7）
 
     def __init__(self, work_dir: str | Path | None = None) -> None:
         self.work_dir = Path(work_dir).resolve() if work_dir is not None else Path.cwd().resolve()

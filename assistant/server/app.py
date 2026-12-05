@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import json
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -23,12 +23,20 @@ from assistant.core.conversation import ConversationManager, Message
 from assistant.core.events import (
     AgentError,
     AgentLoopComplete,
+    AgentPermissionRequest,
     AgentTextDelta,
     AgentThinkingDelta,
     AgentToolCallStart,
     AgentToolResult,
     AgentToolUse,
     AgentTurnComplete,
+    ApprovalAction,
+    ApprovalDecision,
+)
+from assistant.core.permissions import (
+    PermissionChecker,
+    PermissionMode,
+    create_default_checker,
 )
 from assistant.core.session import DEFAULT_SESSIONS_DIR, SessionManager
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
@@ -53,7 +61,36 @@ class ProviderSwitchRequest(BaseModel):
 
 
 class ModeRequest(BaseModel):
-    mode: Literal["default", "plan"]
+    mode: Literal["plan", "default", "accept_edits", "bypass"]
+
+
+class ApprovalRequest(BaseModel):
+    action: ApprovalAction
+    updated_arguments: dict[str, Any] | None = None
+    feedback: str = ""
+
+
+@dataclass
+class PendingApproval:
+    request_id: str
+    tool_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    description: str
+    reason: str
+    allow_persist: bool
+    future: asyncio.Future[ApprovalDecision]
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "tool_id": self.tool_id,
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+            "description": self.description,
+            "reason": self.reason,
+            "allow_persist": self.allow_persist,
+        }
 
 
 def _is_generating(app: FastAPI) -> bool:
@@ -66,6 +103,7 @@ def create_app(
     client_factory: Callable[[ProviderConfig], LLMClient] = create_client,
     tool_registry: ToolRegistry | None = None,
     sessions_dir: str | Path | None = None,
+    permission_checker: PermissionChecker | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -76,6 +114,11 @@ def create_app(
     conversation = ConversationManager()
     registry = tool_registry if tool_registry is not None else create_default_registry()
 
+    if permission_checker is None:
+        tools = registry.list_tools()
+        project_root = tools[0].work_dir if tools else Path.cwd()
+        permission_checker = create_default_checker(project_root)
+
     session_manager = SessionManager(
         sessions_dir if sessions_dir is not None else DEFAULT_SESSIONS_DIR
     )
@@ -84,6 +127,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
+        for pending in list(app.state.pending_approvals.values()):
+            if not pending.future.done():
+                pending.future.cancel()
+        app.state.pending_approvals.clear()
         active = app.state.active_task
         if active is not None and not active.done():
             if app.state.cancel_event is not None:
@@ -101,6 +148,9 @@ def create_app(
     app.state.active_task = None
     app.state.client_factory = client_factory
     app.state.tool_registry = registry
+    app.state.permission_checker = permission_checker
+    app.state.pending_approvals: dict[str, PendingApproval] = {}
+    app.state.resolved_approvals: set[str] = set()
     app.state.session_manager = session_manager
     app.state.current_session = current_session
     app.state.mode: AgentMode = "default"
@@ -151,6 +201,10 @@ def create_app(
             "usage": dict(app.state.total_usage),
             "messages": app.state.conversation.to_public_history(),
             "active_events": list(app.state.active_events),
+            "pending_approvals": [
+                pending.public()
+                for pending in app.state.pending_approvals.values()
+            ],
         }
 
     @app.get("/api/history")
@@ -176,7 +230,16 @@ def create_app(
         if _is_generating(app):
             raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
         app.state.mode = payload.mode
+        app.state.permission_checker.mode = PermissionMode(payload.mode)
         return {"mode": app.state.mode}
+
+    @app.get("/api/permissions/rules")
+    async def permissions_rules() -> dict:
+        checker: PermissionChecker = app.state.permission_checker
+        return {
+            "rules": checker.rule_engine.list_rules(),
+            "session_allows": checker.session_allows,
+        }
 
     @app.post("/api/clear")
     async def clear() -> dict[str, str]:
@@ -184,6 +247,7 @@ def create_app(
             raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
         app.state.conversation.clear()
         app.state.current_session.clear()
+        app.state.permission_checker.clear_session_allows()
         app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
         return {"status": "cleared"}
 
@@ -204,6 +268,7 @@ def create_app(
         session = app.state.session_manager.create_session()
         app.state.current_session = session
         app.state.conversation.clear()
+        app.state.permission_checker.clear_session_allows()
         app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
         return {"session_id": session.session_id}
 
@@ -220,6 +285,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="会话不存在") from exc
 
         app.state.current_session = session
+        app.state.permission_checker.clear_session_allows()
         app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
         return {
             "session_id": session.session_id,
@@ -240,6 +306,59 @@ def create_app(
                 await connection.send_json(payload)
             except Exception:
                 app.state.connections.discard(connection)
+
+    def _resolve_approval(
+        request_id: str,
+        payload: ApprovalRequest,
+    ) -> tuple[str, str]:
+        pending = app.state.pending_approvals.get(request_id)
+        if pending is None:
+            if request_id in app.state.resolved_approvals:
+                return "conflict", "该审批已被处理"
+            return "not_found", "审批请求不存在或已过期"
+        if pending.future.done():
+            app.state.pending_approvals.pop(request_id, None)
+            app.state.resolved_approvals.add(request_id)
+            return "conflict", "该审批已被处理"
+        pending.future.set_result(
+            ApprovalDecision(
+                action=payload.action,
+                updated_arguments=payload.updated_arguments,
+                feedback=payload.feedback,
+            )
+        )
+        app.state.pending_approvals.pop(request_id, None)
+        app.state.resolved_approvals.add(request_id)
+        return "ok", ""
+
+    @app.post("/api/approvals/{request_id}")
+    async def resolve_approval(
+        request_id: str,
+        payload: ApprovalRequest,
+    ) -> dict[str, str]:
+        status, detail = _resolve_approval(request_id, payload)
+        if status == "not_found":
+            raise HTTPException(status_code=404, detail=detail)
+        if status == "conflict":
+            raise HTTPException(status_code=409, detail=detail)
+        await _broadcast(
+            {
+                "type": "approval_resolved",
+                "request_id": request_id,
+                "action": payload.action,
+            }
+        )
+        return {
+            "status": "resolved",
+            "request_id": request_id,
+            "action": payload.action,
+        }
+
+    def _cancel_pending_approvals() -> None:
+        for pending in list(app.state.pending_approvals.values()):
+            if not pending.future.done():
+                pending.future.cancel()
+        app.state.pending_approvals.clear()
 
     async def _run_agent_turn(content: str, effort: EffortLevel = "medium") -> None:
         conversation_manager: ConversationManager = app.state.conversation
@@ -263,6 +382,7 @@ def create_app(
             protocol=provider.protocol,
             mode=app.state.mode,
             on_message=_on_message,
+            permission_checker=app.state.permission_checker,
         )
 
         user_message = conversation_manager.add_user_message(content)
@@ -300,6 +420,21 @@ def create_app(
                             "tool_name": event.tool_name,
                             "arguments": event.arguments,
                         }
+                    )
+                elif isinstance(event, AgentPermissionRequest):
+                    pending = PendingApproval(
+                        request_id=event.request_id,
+                        tool_id=event.tool_id,
+                        tool_name=event.tool_name,
+                        arguments=event.arguments,
+                        description=event.description,
+                        reason=event.reason,
+                        allow_persist=event.allow_persist,
+                        future=event.future,
+                    )
+                    app.state.pending_approvals[event.request_id] = pending
+                    await emit(
+                        {"type": "approval_request", **pending.public()}
                     )
                 elif isinstance(event, AgentToolResult):
                     await emit(
@@ -367,6 +502,7 @@ def create_app(
             with contextlib.suppress(Exception):
                 await _broadcast({"type": "error", "message": str(exc)})
         finally:
+            _cancel_pending_approvals()
             if app.state.active_task is current_task:
                 app.state.active_task = None
                 app.state.cancel_event = None
@@ -403,6 +539,48 @@ def create_app(
                         task = app.state.active_task
                         if task is not None and not task.done():
                             task.cancel()
+                elif message_type == "approval_response":
+                    request_id = data.get("request_id")
+                    action = data.get("action")
+                    updated_arguments = data.get("updated_arguments")
+                    feedback = data.get("feedback", "")
+                    if (
+                        not isinstance(request_id, str)
+                        or action
+                        not in (
+                            "allow_once",
+                            "allow_session",
+                            "allow_always",
+                            "deny",
+                        )
+                        or (
+                            updated_arguments is not None
+                            and not isinstance(updated_arguments, dict)
+                        )
+                        or not isinstance(feedback, str)
+                    ):
+                        await websocket.send_json(
+                            {"type": "error", "message": "无效的审批响应"}
+                        )
+                        continue
+                    payload = ApprovalRequest(
+                        action=action,
+                        updated_arguments=updated_arguments,
+                        feedback=feedback,
+                    )
+                    status, detail = _resolve_approval(request_id, payload)
+                    if status != "ok":
+                        await websocket.send_json(
+                            {"type": "error", "message": detail}
+                        )
+                        continue
+                    await _broadcast(
+                        {
+                            "type": "approval_resolved",
+                            "request_id": request_id,
+                            "action": action,
+                        }
+                    )
                 elif message_type == "chat":
                     content = data.get("content")
                     if not isinstance(content, str) or not content.strip():

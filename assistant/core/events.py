@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -154,6 +155,36 @@ class AgentError:
     message: str
 
 
+# ---------------------------------------------------------------------------
+# 人在回路（HITL）审批事件
+# ---------------------------------------------------------------------------
+
+ApprovalAction = Literal["allow_once", "allow_session", "allow_always", "deny"]
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    """用户对一次挂起审批的最终决定。"""
+
+    action: ApprovalAction
+    updated_arguments: dict[str, Any] | None = None
+    feedback: str = ""
+
+
+@dataclass(frozen=True)
+class AgentPermissionRequest:
+    """Agent 挂起等待人工审批的请求；future 由上层解决。"""
+
+    request_id: str
+    tool_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    description: str
+    reason: str
+    allow_persist: bool
+    future: asyncio.Future[ApprovalDecision]
+
+
 AgentEvent = (
     AgentThinkingDelta
     | AgentTextDelta
@@ -163,4 +194,5 @@ AgentEvent = (
     | AgentTurnComplete
     | AgentLoopComplete
     | AgentError
+    | AgentPermissionRequest
 )
