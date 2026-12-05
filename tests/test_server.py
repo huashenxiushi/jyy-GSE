@@ -46,6 +46,7 @@ class FakeLLMClient(LLMClient):
         self.closed = False
         self.calls: list[list[dict]] = []
         self.tools_passed: list = []
+        self.system_prompts: list[str] = []
 
     async def stream_chat(
         self,
@@ -55,6 +56,7 @@ class FakeLLMClient(LLMClient):
     ) -> AsyncGenerator[StreamEvent, None]:
         self.calls.append([dict(message) for message in messages])
         self.tools_passed.append(tools)
+        self.system_prompts.append(system_prompt)
 
         if self.responses is not None:
             call_index = len(self.calls) - 1
@@ -128,13 +130,33 @@ def build_client(tmp_path):
             config=make_config(),
             client_factory=factory,
             tool_registry=create_default_registry(tmp_path),
+            sessions_dir=tmp_path / "sessions",
         )
         return app, created
 
     return _build
 
 
-def test_index_health_and_providers(build_client):
+def done_payload(input_tokens: int, output_tokens: int, total_turns: int) -> dict:
+    return {
+        "type": "done",
+        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+        "cancelled": False,
+        "stop_reason": "completed",
+        "total_turns": total_turns,
+    }
+
+
+def receive_until_done(websocket) -> list[dict]:
+    events = []
+    while True:
+        message = websocket.receive_json()
+        events.append(message)
+        if message["type"] in {"done", "error"}:
+            return events
+
+
+def test_index_health_providers_and_state(build_client):
     app, _ = build_client()
     with TestClient(app) as client:
         index = client.get("/")
@@ -152,6 +174,14 @@ def test_index_health_and_providers(build_client):
         dumped = json.dumps(data, ensure_ascii=False)
         assert "key-a" not in dumped
         assert "key-b" not in dumped
+
+        state = client.get("/api/state").json()
+        assert state["mode"] == "default"
+        assert state["running"] is False
+        assert state["messages"] == []
+        assert state["active_events"] == []
+        assert state["usage"] == {"input_tokens": 0, "output_tokens": 0}
+        assert state["session_id"]
 
 
 def test_switch_provider(build_client):
@@ -182,13 +212,14 @@ def test_ws_chat_streams_and_persists_history(build_client):
             assert websocket.receive_json() == {"type": "thinking_delta", "text": "先想一想"}
             assert websocket.receive_json() == {"type": "text_delta", "text": "你好"}
             assert websocket.receive_json() == {"type": "text_delta", "text": "呀"}
+            assert websocket.receive_json() == {
+                "type": "turn_complete",
+                "turn": 1,
+                "usage": {"input_tokens": 3, "output_tokens": 5},
+            }
             done = websocket.receive_json()
 
-        assert done == {
-            "type": "done",
-            "usage": {"input_tokens": 3, "output_tokens": 5},
-            "cancelled": False,
-        }
+        assert done == done_payload(3, 5, 1)
         history = client.get("/api/history").json()["messages"]
         assert history == [
             {"role": "user", "content": "hi", "thinking": None},
@@ -201,14 +232,20 @@ def test_clear_history(build_client):
     with TestClient(app) as client:
         with client.websocket_connect("/ws") as websocket:
             websocket.send_json({"type": "chat", "content": "hello"})
-            while websocket.receive_json()["type"] != "done":
-                pass
-        time.sleep(0.1)
+            receive_until_done(websocket)
 
+        time.sleep(0.1)
+        session_id = client.get("/api/state").json()["session_id"]
         response = client.post("/api/clear")
         assert response.status_code == 200
         assert response.json() == {"status": "cleared"}
         assert client.get("/api/history").json()["messages"] == []
+        assert client.get("/api/state").json()["messages"] == []
+
+        summaries = client.get("/api/sessions").json()["sessions"]
+        current = next(item for item in summaries if item["session_id"] == session_id)
+        assert current["message_count"] == 0
+        assert current["title"] == "新会话"
 
 
 def test_ws_cancel_interrupts_slow_stream(build_client):
@@ -226,6 +263,7 @@ def test_ws_cancel_interrupts_slow_stream(build_client):
                     break
 
             assert message["cancelled"] is True
+            assert message["stop_reason"] == "cancelled"
             assert message["usage"] == {"input_tokens": 0, "output_tokens": 0}
 
 
@@ -240,6 +278,9 @@ def test_ws_error_rolls_back_user_message(build_client):
             assert "boom" in message["message"]
 
         assert client.get("/api/history").json()["messages"] == []
+        assert client.get("/api/state").json()["messages"] == []
+        summaries = client.get("/api/sessions").json()["sessions"]
+        assert summaries[0]["message_count"] == 0
 
 
 def test_ws_error_keeps_partial_assistant_message(build_client):
@@ -287,7 +328,7 @@ def test_tools_endpoint_lists_six_builtin_tools(build_client):
         assert read_tool["description"]
 
 
-def test_ws_single_step_tool_flow(build_client, tmp_path):
+def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
     (tmp_path / "note.txt").write_text("hello from file", encoding="utf-8")
     first_round = [
         ToolCallStart(tool_id="call_1", tool_name="read_file"),
@@ -318,9 +359,11 @@ def test_ws_single_step_tool_flow(build_client, tmp_path):
 
         assert [event["type"] for event in events] == [
             "tool_call_start",
+            "turn_complete",
             "tool_use",
             "tool_result",
             "text_delta",
+            "turn_complete",
             "done",
         ]
         assert events[0] == {
@@ -328,14 +371,17 @@ def test_ws_single_step_tool_flow(build_client, tmp_path):
             "tool_id": "call_1",
             "tool_name": "read_file",
         }
-        assert events[1]["arguments"] == {"file_path": "note.txt"}
-        assert events[2]["is_error"] is False
-        assert "hello from file" in events[2]["output"]
-        assert events[-1] == {
-            "type": "done",
-            "usage": {"input_tokens": 30, "output_tokens": 12},
-            "cancelled": False,
+        assert events[1] == {
+            "type": "turn_complete",
+            "turn": 1,
+            "usage": {"input_tokens": 10, "output_tokens": 4},
         }
+        assert events[2]["arguments"] == {"file_path": "note.txt"}
+        assert events[3]["is_error"] is False
+        assert "hello from file" in events[3]["output"]
+        assert "elapsed" in events[3]
+        assert events[4] == {"type": "text_delta", "text": "文件内容是 hello from file。"}
+        assert events[6] == done_payload(30, 12, 2)
 
         history = client.get("/api/history").json()["messages"]
         assert history[0] == {"role": "user", "content": "读一下 note.txt", "thinking": None}
@@ -361,7 +407,8 @@ def test_ws_single_step_tool_flow(build_client, tmp_path):
         fake = clients[0]
         assert fake.tools_passed[0] is not None
         assert len(fake.tools_passed[0]) == 6
-        assert fake.tools_passed[1] is None
+        assert fake.tools_passed[1] is not None
+        assert len(fake.tools_passed[1]) == 6
         second_round_messages = fake.calls[1]
         assert any(
             message.get("role") == "tool"
@@ -389,12 +436,7 @@ def test_ws_tool_failure_is_fed_back_to_model(build_client):
     with TestClient(app) as client:
         with client.websocket_connect("/ws") as websocket:
             websocket.send_json({"type": "chat", "content": "读不存在的文件"})
-            events = []
-            while True:
-                message = websocket.receive_json()
-                events.append(message)
-                if message["type"] in {"done", "error"}:
-                    break
+            events = receive_until_done(websocket)
 
         result_event = next(event for event in events if event["type"] == "tool_result")
         assert result_event["is_error"] is True
@@ -407,3 +449,214 @@ def test_ws_tool_failure_is_fed_back_to_model(build_client):
         assert "file not found" in tool_result["content"]
         assert history[3]["content"] == "文件不存在，请确认路径。"
 
+
+def test_ws_multi_turn_react_chain(build_client, tmp_path):
+    (tmp_path / "alpha.py").write_text("print('hi')", encoding="utf-8")
+    responses = [
+        [
+            ToolCallComplete("call_1", "glob", {"pattern": "**/*.py"}),
+            StreamEnd(input_tokens=10, output_tokens=2, finish_reason="tool_calls"),
+        ],
+        [
+            ToolCallComplete("call_2", "read_file", {"file_path": "alpha.py"}),
+            StreamEnd(input_tokens=20, output_tokens=3, finish_reason="tool_calls"),
+        ],
+        [
+            TextDelta(text="总结：有一个 Python 文件。"),
+            StreamEnd(input_tokens=30, output_tokens=4),
+        ],
+    ]
+    app, clients = build_client(responses=responses)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "调研项目"})
+            events = receive_until_done(websocket)
+
+        types = [event["type"] for event in events]
+        assert types.count("tool_use") == 2
+        assert types.count("tool_result") == 2
+        assert types.count("turn_complete") == 3
+        assert events[-1] == done_payload(60, 9, 3)
+
+        history = client.get("/api/history").json()["messages"]
+        assert [message["role"] for message in history] == [
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+        ]
+        assert history[-1]["content"] == "总结：有一个 Python 文件。"
+
+        fake = clients[0]
+        assert len(fake.calls) == 3
+        assert all(tools is not None and len(tools) == 6 for tools in fake.tools_passed)
+
+
+def test_state_active_events_clear_after_committed_turn(build_client, tmp_path):
+    (tmp_path / "note.txt").write_text("hello", encoding="utf-8")
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "read_file",
+                {"file_path": "note.txt"},
+            ),
+            StreamEnd(input_tokens=1, output_tokens=1, finish_reason="tool_calls"),
+        ],
+        [
+            *[TextDelta(text=str(index)) for index in range(10)],
+            StreamEnd(input_tokens=1, output_tokens=1),
+        ],
+    ]
+    app, _ = build_client(responses=responses, delay=0.05)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "两轮任务"})
+
+        deadline = time.time() + 4
+        state = None
+        observed_round_two = False
+        while time.time() < deadline:
+            state = client.get("/api/state").json()
+            active_types = {event["type"] for event in state["active_events"]}
+            if "text_delta" in active_types and len(state["messages"]) >= 3:
+                observed_round_two = True
+                break
+            if not state["running"] and len(state["messages"]) >= 4:
+                break
+            time.sleep(0.02)
+
+        assert state is not None
+        assert observed_round_two, "未能观测到第二轮进行中的状态"
+
+        active_types = {event["type"] for event in state["active_events"]}
+        assert "text_delta" in active_types
+        assert "tool_call_start" not in active_types
+        assert "tool_use" not in active_types
+        assert "tool_result" not in active_types
+        assert [message["role"] for message in state["messages"]] == [
+            "user",
+            "assistant",
+            "user",
+        ]
+
+        while time.time() < deadline:
+            state = client.get("/api/state").json()
+            if not state["running"]:
+                break
+            time.sleep(0.02)
+
+        assert state["messages"][-1]["content"] == "0123456789"
+
+
+def test_ws_disconnect_does_not_cancel_background_task(build_client):
+    events = [TextDelta(text=str(index % 10)) for index in range(20)]
+    events.append(StreamEnd(input_tokens=20, output_tokens=20))
+    app, _ = build_client(events=events, delay=0.05)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "长任务"})
+            first = websocket.receive_json()
+            assert first["type"] == "text_delta"
+
+        # 断线后后台任务仍在跑：状态接口应能读到 running 与已广播事件。
+        state = client.get("/api/state").json()
+        assert state["running"] is True
+        assert any(event["type"] == "text_delta" for event in state["active_events"])
+
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            state = client.get("/api/state").json()
+            if not state["running"] and len(state["messages"]) >= 2:
+                break
+            time.sleep(0.05)
+
+        assert state is not None
+        assert state["running"] is False
+        assert [message["role"] for message in state["messages"]] == [
+            "user",
+            "assistant",
+        ]
+        assert state["messages"][1]["content"] == "".join(
+            str(index % 10) for index in range(20)
+        )
+
+
+def test_mode_switch_plan_limits_tools(build_client):
+    app, clients = build_client(
+        responses=[[TextDelta(text="只读回答"), StreamEnd()]]
+    )
+    with TestClient(app) as client:
+        assert client.post("/api/mode", json={"mode": "plan"}).json() == {"mode": "plan"}
+        assert client.get("/api/state").json()["mode"] == "plan"
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "看看代码"})
+            receive_until_done(websocket)
+
+        names = {
+            schema["function"]["name"] for schema in clients[0].tools_passed[0]
+        }
+        assert names == {"read_file", "glob", "grep"}
+
+        assert client.post("/api/mode", json={"mode": "default"}).json() == {
+            "mode": "default"
+        }
+        assert client.post("/api/mode", json={"mode": "invalid"}).status_code == 422
+
+
+def test_sessions_create_load_and_list(build_client):
+    app, _ = build_client(
+        responses=[[TextDelta(text="答复一"), StreamEnd(input_tokens=1, output_tokens=1)]]
+    )
+    with TestClient(app) as client:
+        first_session = client.get("/api/state").json()["session_id"]
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "第一问"})
+            receive_until_done(websocket)
+
+        sessions = client.get("/api/sessions").json()
+        assert sessions["current"] == first_session
+        first_summary = next(
+            item for item in sessions["sessions"] if item["session_id"] == first_session
+        )
+        assert first_summary["title"] == "第一问"
+        assert first_summary["message_count"] == 2
+
+        second_session = client.post("/api/sessions").json()["session_id"]
+        assert second_session != first_session
+        assert client.get("/api/state").json()["messages"] == []
+
+        loaded = client.post(f"/api/sessions/{first_session}/load").json()
+        assert loaded["session_id"] == first_session
+        assert [message["role"] for message in loaded["messages"]] == [
+            "user",
+            "assistant",
+        ]
+        assert loaded["messages"][1]["content"] == "答复一"
+        assert client.get("/api/state").json()["session_id"] == first_session
+
+        missing = client.post("/api/sessions/not-exist/load")
+        assert missing.status_code == 404
+
+
+def test_multiple_websocket_clients_receive_broadcast(build_client):
+    app, _ = build_client(events=[TextDelta(text="广播"), StreamEnd()])
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as first:
+            with client.websocket_connect("/ws") as second:
+                first.send_json({"type": "chat", "content": "hi"})
+                first_events = receive_until_done(first)
+                second_events = receive_until_done(second)
+
+        assert [event["type"] for event in first_events] == [
+            event["type"] for event in second_events
+        ]
+        assert first_events[0] == {"type": "text_delta", "text": "广播"}
+        assert second_events[0] == {"type": "text_delta", "text": "广播"}

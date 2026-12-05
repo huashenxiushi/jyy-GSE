@@ -113,6 +113,45 @@
       border-color: #cbd5e1;
     }
 
+    .mode-toggle {
+      display: flex;
+      height: 34px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      overflow: hidden;
+    }
+
+    .mode-btn {
+      padding: 0 10px;
+      border: none;
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      cursor: pointer;
+    }
+
+    .mode-btn.active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .mode-btn.plan.active {
+      background: #b45309;
+    }
+
+    .mode-btn:disabled,
+    .ghost-btn:disabled,
+    .controls select:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .controls #sessionSelect {
+      max-width: 34vw;
+    }
+
     .messages {
       flex: 1 1 auto;
       overflow-y: auto;
@@ -387,6 +426,12 @@
         <!-- 扩展位：审批中心 / 深度研究 / 评测 入口将在此处追加 -->
       </div>
       <div class="controls">
+        <div class="mode-toggle" id="modeToggle" role="group" aria-label="Agent 模式">
+          <button class="mode-btn active" data-mode="default" type="button">DEFAULT</button>
+          <button class="mode-btn plan" data-mode="plan" type="button">PLAN</button>
+        </div>
+        <select id="sessionSelect" aria-label="历史会话"></select>
+        <button id="newSessionBtn" class="ghost-btn" type="button">+ 新会话</button>
         <select id="providerSelect" aria-label="选择模型"></select>
         <button id="clearBtn" class="ghost-btn" type="button">清空</button>
       </div>
@@ -410,6 +455,9 @@
     const sendBtn = document.getElementById("sendBtn");
     const clearBtn = document.getElementById("clearBtn");
     const providerSelect = document.getElementById("providerSelect");
+    const sessionSelect = document.getElementById("sessionSelect");
+    const newSessionBtn = document.getElementById("newSessionBtn");
+    const modeToggle = document.getElementById("modeToggle");
     const statusDot = document.getElementById("statusDot");
     const toastEl = document.getElementById("toast");
 
@@ -418,6 +466,8 @@
     let generating = false;
     let streamState = null;
     let currentProviderName = "";
+    let currentMode = "default";
+    let currentSessionId = "";
     let toastTimer = null;
 
     /* ---------- 轻量 Markdown 渲染（转义优先，防 XSS） ---------- */
@@ -528,6 +578,11 @@
       generating = value;
       sendBtn.textContent = value ? "停止" : "发送";
       sendBtn.classList.toggle("stop", value);
+      sessionSelect.disabled = value;
+      newSessionBtn.disabled = value;
+      modeToggle.querySelectorAll(".mode-btn").forEach((btn) => {
+        btn.disabled = value;
+      });
     }
 
     /* ---------- 消息渲染 ---------- */
@@ -557,15 +612,19 @@
       }
     }
 
-    function setToolStatus(card, status) {
+    function setToolStatus(card, status, elapsed) {
       const badge = card.querySelector(".tool-badge");
       if (!badge) return;
+      const suffix =
+        typeof elapsed === "number" && isFinite(elapsed)
+          ? " · " + elapsed.toFixed(2) + "s"
+          : "";
       badge.classList.remove("success", "error");
       if (status === "success") {
-        badge.textContent = "成功";
+        badge.textContent = "成功" + suffix;
         badge.classList.add("success");
       } else if (status === "error") {
-        badge.textContent = "失败";
+        badge.textContent = "失败" + suffix;
         badge.classList.add("error");
       } else {
         badge.textContent = "执行中";
@@ -613,7 +672,7 @@
       return details;
     }
 
-    function updateToolCard(card, toolName, args, output, status) {
+    function updateToolCard(card, toolName, args, output, status, elapsed) {
       if (toolName) {
         const nameEl = card.querySelector(".tool-name");
         if (nameEl) nameEl.textContent = toolName;
@@ -626,14 +685,28 @@
         const outputEl = card.querySelector(".tool-output");
         if (outputEl) outputEl.textContent = output || "(no output)";
       }
-      if (status) setToolStatus(card, status);
+      if (status) setToolStatus(card, status, elapsed);
     }
 
     function getOrCreateToolCard(toolId, toolName) {
+      if (streamState) {
+        const cached = streamState.cards.get(toolId);
+        if (cached && cached.isConnected) return cached;
+      }
+
+      // 重连补拉 active_events 时复用历史消息里已渲染的同一张工具卡片。
+      const existing = toolId
+        ? Array.from(messagesEl.querySelectorAll(".tool-card")).find(
+            (el) => el.dataset.toolId === toolId
+          )
+        : null;
+      if (existing) {
+        if (streamState) streamState.cards.set(toolId, existing);
+        return existing;
+      }
+
       ensureAssistantBubble();
-      let card = streamState.cards.get(toolId);
-      if (card && card.isConnected) return card;
-      card = createToolCard(toolId, toolName);
+      const card = createToolCard(toolId, toolName);
       streamState.toolsEl.appendChild(card);
       streamState.cards.set(toolId, card);
       scrollToBottom();
@@ -817,20 +890,25 @@
 
         case "tool_result": {
           const card = getOrCreateToolCard(data.tool_id, data.tool_name);
-          streamState.afterTools = true;
+          if (streamState) streamState.afterTools = true;
           updateToolCard(
             card,
             data.tool_name,
             undefined,
             data.output,
-            data.is_error ? "error" : "success"
+            data.is_error ? "error" : "success",
+            data.elapsed
           );
           break;
         }
 
+        case "turn_complete":
+          break;
+
         case "done":
           finalizeStreaming();
           setGenerating(false);
+          refreshSessions().catch(() => {});
           scrollToBottom();
           break;
 
@@ -853,7 +931,14 @@
       const protocol = location.protocol === "https:" ? "wss" : "ws";
       socket = new WebSocket(protocol + "://" + location.host + "/ws");
 
-      socket.onopen = () => setStatus(true);
+      socket.onopen = async () => {
+        setStatus(true);
+        try {
+          await syncState();
+        } catch (error) {
+          showToast(error.message);
+        }
+      };
 
       socket.onmessage = (event) => {
         let data;
@@ -905,6 +990,45 @@
       });
       currentProviderName = data.current;
       providerSelect.value = data.current;
+    }
+
+    function updateModeButtons() {
+      modeToggle.querySelectorAll(".mode-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.mode === currentMode);
+      });
+    }
+
+    function renderSessions(data) {
+      sessionSelect.innerHTML = "";
+      (data.sessions || []).forEach((session) => {
+        const option = document.createElement("option");
+        option.value = session.session_id;
+        option.textContent = session.title + " (" + session.message_count + ")";
+        sessionSelect.appendChild(option);
+      });
+      currentSessionId = data.current || "";
+      sessionSelect.value = currentSessionId;
+    }
+
+    async function refreshSessions() {
+      const data = await apiFetch("/api/sessions");
+      renderSessions(data);
+    }
+
+    async function syncState() {
+      const state = await apiFetch("/api/state");
+      currentMode = state.mode || "default";
+      updateModeButtons();
+      currentSessionId = state.session_id;
+      renderHistory(state.messages || []);
+      setGenerating(Boolean(state.running));
+
+      if (state.running) {
+        // 重连时把后台任务已广播过的事件按顺序回放，无缝接续进度。
+        (state.active_events || []).forEach(handleEvent);
+      }
+
+      await refreshSessions();
     }
 
     function sendOrStop() {
@@ -962,11 +1086,75 @@
       }
     });
 
+    modeToggle.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const target = btn.dataset.mode;
+        if (!target || target === currentMode) return;
+        if (generating) {
+          showToast("正在生成回复，请等待或点击停止");
+          return;
+        }
+        try {
+          const data = await apiFetch("/api/mode", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: target }),
+          });
+          currentMode = data.mode;
+          updateModeButtons();
+        } catch (error) {
+          showToast(error.message);
+          updateModeButtons();
+        }
+      });
+    });
+
+    sessionSelect.addEventListener("change", async () => {
+      if (generating) {
+        sessionSelect.value = currentSessionId;
+        showToast("正在生成回复，请等待或点击停止");
+        return;
+      }
+      const target = sessionSelect.value;
+      try {
+        const data = await apiFetch(
+          "/api/sessions/" + encodeURIComponent(target) + "/load",
+          { method: "POST" }
+        );
+        currentSessionId = data.session_id;
+        streamState = null;
+        renderHistory(data.messages || []);
+        setGenerating(false);
+      } catch (error) {
+        showToast(error.message);
+        refreshSessions().catch(() => {});
+      }
+    });
+
+    newSessionBtn.addEventListener("click", async () => {
+      if (generating) {
+        showToast("正在生成回复，请等待或点击停止");
+        return;
+      }
+      try {
+        const data = await apiFetch("/api/sessions", { method: "POST" });
+        currentSessionId = data.session_id;
+        streamState = null;
+        renderHistory([]);
+        setGenerating(false);
+        await refreshSessions();
+        inputEl.focus();
+      } catch (error) {
+        showToast(error.message);
+      }
+    });
+
     clearBtn.addEventListener("click", async () => {
       try {
         await apiFetch("/api/clear", { method: "POST" });
         messagesEl.innerHTML = "";
         streamState = null;
+        refreshSessions().catch(() => {});
       } catch (error) {
         showToast(error.message);
       }
@@ -974,12 +1162,8 @@
 
     async function init() {
       try {
-        const [providersData, historyData] = await Promise.all([
-          apiFetch("/api/providers"),
-          apiFetch("/api/history"),
-        ]);
+        const providersData = await apiFetch("/api/providers");
         renderProviders(providersData);
-        renderHistory(historyData.messages);
       } catch (error) {
         showToast(error.message);
       }

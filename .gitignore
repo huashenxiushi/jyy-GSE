@@ -15,6 +15,9 @@ config.yaml
 .env
 .env.*
 
+# 本地会话存档
+.assistant/
+
 # 日志与系统文件
 *.log
 .DS_Store

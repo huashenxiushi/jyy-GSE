@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket 后端：流式对话与单步工具调用。"""
+"""FastAPI + WebSocket 后端：驱动 Agent、广播事件与会话恢复。"""
 
 from __future__ import annotations
 
@@ -7,39 +7,53 @@ import asyncio
 import contextlib
 import json
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
+from assistant.core.agent import Agent, AgentMode, EffortLevel
 from assistant.core.client import LLMClient, create_client
 from assistant.core.config import AppConfig, ConfigError, ProviderConfig, load_config
-from assistant.core.conversation import (
-    ConversationManager,
-    ThinkingBlock,
-    ToolResultBlock,
-    ToolUseBlock,
-)
+from assistant.core.conversation import ConversationManager, Message
 from assistant.core.events import (
-    StreamEnd,
-    TextDelta,
-    ThinkingComplete,
-    ThinkingDelta,
-    ToolCallComplete,
-    ToolCallStart,
+    AgentError,
+    AgentLoopComplete,
+    AgentTextDelta,
+    AgentThinkingDelta,
+    AgentToolCallStart,
+    AgentToolResult,
+    AgentToolUse,
+    AgentTurnComplete,
 )
-from assistant.core.tools.base import ToolResult
+from assistant.core.session import DEFAULT_SESSIONS_DIR, SessionManager
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 INDEX_FILE = WEB_DIR / "index.html"
 
+ACTIVE_EVENT_TYPES = frozenset(
+    {
+        "thinking_delta",
+        "text_delta",
+        "tool_call_start",
+        "tool_use",
+        "tool_result",
+        "turn_complete",
+    }
+)
+
 
 class ProviderSwitchRequest(BaseModel):
     name: str
+
+
+class ModeRequest(BaseModel):
+    mode: Literal["default", "plan"]
 
 
 def _is_generating(app: FastAPI) -> bool:
@@ -51,6 +65,7 @@ def create_app(
     config: AppConfig | None = None,
     client_factory: Callable[[ProviderConfig], LLMClient] = create_client,
     tool_registry: ToolRegistry | None = None,
+    sessions_dir: str | Path | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -61,11 +76,18 @@ def create_app(
     conversation = ConversationManager()
     registry = tool_registry if tool_registry is not None else create_default_registry()
 
+    session_manager = SessionManager(
+        sessions_dir if sessions_dir is not None else DEFAULT_SESSIONS_DIR
+    )
+    current_session = session_manager.create_session()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
         active = app.state.active_task
         if active is not None and not active.done():
+            if app.state.cancel_event is not None:
+                app.state.cancel_event.set()
             active.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await active
@@ -79,6 +101,16 @@ def create_app(
     app.state.active_task = None
     app.state.client_factory = client_factory
     app.state.tool_registry = registry
+    app.state.session_manager = session_manager
+    app.state.current_session = current_session
+    app.state.mode: AgentMode = "default"
+    app.state.connections: set[WebSocket] = set()
+    app.state.cancel_event: asyncio.Event | None = None
+    app.state.active_events: list[dict[str, Any]] = []
+    app.state.total_usage: dict[str, int] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
 
     @app.get("/")
     async def index() -> HTMLResponse:
@@ -109,6 +141,22 @@ def create_app(
             ]
         }
 
+    @app.get("/api/state")
+    async def state() -> dict:
+        return {
+            "session_id": app.state.current_session.session_id,
+            "mode": app.state.mode,
+            "current_provider": app.state.current_provider.name,
+            "running": _is_generating(app),
+            "usage": dict(app.state.total_usage),
+            "messages": app.state.conversation.to_public_history(),
+            "active_events": list(app.state.active_events),
+        }
+
+    @app.get("/api/history")
+    async def history() -> dict:
+        return {"messages": app.state.conversation.to_public_history()}
+
     @app.post("/api/provider")
     async def switch_provider(payload: ProviderSwitchRequest) -> dict[str, str]:
         if _is_generating(app):
@@ -123,268 +171,268 @@ def create_app(
         app.state.current_provider = provider
         return {"current": provider.name}
 
+    @app.post("/api/mode")
+    async def switch_mode(payload: ModeRequest) -> dict[str, str]:
+        if _is_generating(app):
+            raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
+        app.state.mode = payload.mode
+        return {"mode": app.state.mode}
+
     @app.post("/api/clear")
     async def clear() -> dict[str, str]:
         if _is_generating(app):
             raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
         app.state.conversation.clear()
+        app.state.current_session.clear()
+        app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
         return {"status": "cleared"}
 
-    @app.get("/api/history")
-    async def history() -> dict:
-        return {"messages": app.state.conversation.to_public_history()}
+    @app.get("/api/sessions")
+    async def list_sessions() -> dict:
+        return {
+            "current": app.state.current_session.session_id,
+            "sessions": [
+                asdict(summary)
+                for summary in app.state.session_manager.list_sessions()
+            ],
+        }
 
-    async def _stream_reply(websocket: WebSocket, content: str) -> None:
+    @app.post("/api/sessions")
+    async def create_session() -> dict[str, str]:
+        if _is_generating(app):
+            raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
+        session = app.state.session_manager.create_session()
+        app.state.current_session = session
+        app.state.conversation.clear()
+        app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
+        return {"session_id": session.session_id}
+
+    @app.post("/api/sessions/{session_id}/load")
+    async def load_session(session_id: str) -> dict:
+        if _is_generating(app):
+            raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
+        try:
+            session = app.state.session_manager.load_into_conversation(
+                session_id,
+                app.state.conversation,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="会话不存在") from exc
+
+        app.state.current_session = session
+        app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
+        return {
+            "session_id": session.session_id,
+            "messages": app.state.conversation.to_public_history(),
+        }
+
+    def _rewrite_current_session() -> None:
+        """把内存历史重新写回当前 JSONL（仅用于失败回滚后的清理）。"""
+        session = app.state.current_session
+        session.clear()
+        for message in app.state.conversation.get_messages():
+            session.append_message(message)
+
+    async def _broadcast(payload: dict[str, Any]) -> None:
+        """向所有活跃连接广播；死连接自动剔除，绝不影响后台任务。"""
+        for connection in list(app.state.connections):
+            try:
+                await connection.send_json(payload)
+            except Exception:
+                app.state.connections.discard(connection)
+
+    async def _run_agent_turn(content: str, effort: EffortLevel = "medium") -> None:
         conversation_manager: ConversationManager = app.state.conversation
-        llm_client: LLMClient = app.state.client
-        registry: ToolRegistry = app.state.tool_registry
-        protocol = app.state.current_provider.protocol
+        session = app.state.current_session
+        provider = app.state.current_provider
+        current_task = asyncio.current_task()
 
-        checkpoint = conversation_manager.message_count
-        conversation_manager.add_user_message(content)
+        app.state.active_events = []
+        app.state.cancel_event = asyncio.Event()
+        cancel_event = app.state.cancel_event
 
-        def new_state() -> dict[str, Any]:
-            return {
-                "text": "",
-                "thinking": "",
-                "thinking_blocks": [],
-                "tool_calls": [],
-                "input_tokens": 0,
-                "output_tokens": 0,
-            }
+        def _on_message(message: Message) -> None:
+            # 已提交进历史的内容由 state.messages 负责渲染，
+            # 清掉 active_events 避免断线重连时同一轮内容被回放两次。
+            session.append_message(message)
+            app.state.active_events.clear()
 
-        first_state = new_state()
-        second_state = new_state()
-        phase = "first"
-        tool_assistant_saved = False
-        assistant_saved = False
+        agent = Agent(
+            client=app.state.client,
+            registry=app.state.tool_registry,
+            protocol=provider.protocol,
+            mode=app.state.mode,
+            on_message=_on_message,
+        )
 
-        async def run_stream(
-            state: dict[str, Any],
-            tools_arg: list[dict] | None,
-            send_tool_events: bool,
-        ) -> None:
-            async for event in llm_client.stream_chat(
-                conversation_manager.to_api_messages(protocol), tools=tools_arg
+        user_message = conversation_manager.add_user_message(content)
+        session.append_message(user_message)
+
+        async def emit(payload: dict[str, Any]) -> None:
+            await _broadcast(payload)
+            if payload["type"] in ACTIVE_EVENT_TYPES:
+                app.state.active_events.append(payload)
+
+        turns_completed = 0
+        try:
+            async for event in agent.run(
+                conversation_manager,
+                effort=effort,
+                cancel_event=cancel_event,
             ):
-                if isinstance(event, ThinkingDelta):
-                    state["thinking"] += event.text
-                    await websocket.send_json({"type": "thinking_delta", "text": event.text})
-                elif isinstance(event, ThinkingComplete):
-                    if not state["thinking"]:
-                        state["thinking"] = event.thinking
-                    state["thinking_blocks"].append(
-                        ThinkingBlock(thinking=event.thinking, signature=event.signature)
+                if isinstance(event, AgentThinkingDelta):
+                    await emit({"type": "thinking_delta", "text": event.text})
+                elif isinstance(event, AgentTextDelta):
+                    await emit({"type": "text_delta", "text": event.text})
+                elif isinstance(event, AgentToolCallStart):
+                    await emit(
+                        {
+                            "type": "tool_call_start",
+                            "tool_id": event.tool_id,
+                            "tool_name": event.tool_name,
+                        }
                     )
-                elif isinstance(event, TextDelta):
-                    state["text"] += event.text
-                    await websocket.send_json({"type": "text_delta", "text": event.text})
-                elif isinstance(event, ToolCallStart):
-                    if send_tool_events:
-                        await websocket.send_json(
+                elif isinstance(event, AgentToolUse):
+                    await emit(
+                        {
+                            "type": "tool_use",
+                            "tool_id": event.tool_id,
+                            "tool_name": event.tool_name,
+                            "arguments": event.arguments,
+                        }
+                    )
+                elif isinstance(event, AgentToolResult):
+                    await emit(
+                        {
+                            "type": "tool_result",
+                            "tool_id": event.tool_id,
+                            "tool_name": event.tool_name,
+                            "output": event.output,
+                            "is_error": event.is_error,
+                            "elapsed": round(event.elapsed, 3),
+                        }
+                    )
+                elif isinstance(event, AgentTurnComplete):
+                    turns_completed = event.turn
+                    await emit(
+                        {
+                            "type": "turn_complete",
+                            "turn": event.turn,
+                            "usage": {
+                                "input_tokens": event.input_tokens,
+                                "output_tokens": event.output_tokens,
+                            },
+                        }
+                    )
+                elif isinstance(event, AgentError):
+                    await _broadcast(
+                        {"type": "error", "message": event.message}
+                    )
+                elif isinstance(event, AgentLoopComplete):
+                    app.state.total_usage["input_tokens"] += (
+                        event.total_input_tokens
+                    )
+                    app.state.total_usage["output_tokens"] += (
+                        event.total_output_tokens
+                    )
+                    if event.stop_reason in ("error", "cancelled"):
+                        # 首轮空回复就失败/取消时，回滚刚写入的孤立 user 消息。
+                        if conversation_manager.pop_last_if_user() is not None:
+                            _rewrite_current_session()
+                    if event.stop_reason != "error":
+                        await _broadcast(
                             {
-                                "type": "tool_call_start",
-                                "tool_id": event.tool_id,
-                                "tool_name": event.tool_name,
+                                "type": "done",
+                                "usage": dict(app.state.total_usage),
+                                "cancelled": event.stop_reason == "cancelled",
+                                "stop_reason": event.stop_reason,
+                                "total_turns": event.total_turns,
                             }
                         )
-                elif isinstance(event, ToolCallComplete):
-                    if send_tool_events:
-                        state["tool_calls"].append(event)
-                elif isinstance(event, StreamEnd):
-                    state["input_tokens"] += event.input_tokens
-                    state["output_tokens"] += event.output_tokens
-
-        try:
-            await run_stream(first_state, registry.get_schemas(protocol), True)
-            tool_calls: list[ToolCallComplete] = first_state["tool_calls"]
-
-            if not tool_calls:
-                if first_state["text"]:
-                    conversation_manager.add_assistant_message(
-                        first_state["text"],
-                        first_state["thinking"] or None,
-                        thinking_blocks=first_state["thinking_blocks"],
-                    )
-                    assistant_saved = True
-                else:
-                    conversation_manager.rollback_to(checkpoint)
-                await websocket.send_json(
-                    {
-                        "type": "done",
-                        "usage": {
-                            "input_tokens": first_state["input_tokens"],
-                            "output_tokens": first_state["output_tokens"],
-                        },
-                        "cancelled": False,
-                    }
-                )
-                return
-
-            tool_uses = [
-                ToolUseBlock(
-                    tool_use_id=call.tool_id,
-                    tool_name=call.tool_name,
-                    arguments=call.arguments,
-                )
-                for call in tool_calls
-            ]
-            conversation_manager.add_assistant_message(
-                first_state["text"],
-                first_state["thinking"] or None,
-                tool_uses=tool_uses,
-                thinking_blocks=first_state["thinking_blocks"],
-            )
-            tool_assistant_saved = True
-            phase = "tools"
-
-            result_blocks: list[ToolResultBlock] = []
-            for call in tool_calls:
-                await websocket.send_json(
-                    {
-                        "type": "tool_use",
-                        "tool_id": call.tool_id,
-                        "tool_name": call.tool_name,
-                        "arguments": call.arguments,
-                    }
-                )
-                if call.parse_error:
-                    result = ToolResult(
-                        output=f"Error: invalid tool arguments JSON: {call.parse_error}",
-                        is_error=True,
-                    )
-                else:
-                    result = await registry.execute_tool(call.tool_name, call.arguments)
-                result_blocks.append(
-                    ToolResultBlock(
-                        tool_use_id=call.tool_id,
-                        tool_name=call.tool_name,
-                        content=result.output,
-                        is_error=result.is_error,
-                    )
-                )
-                await websocket.send_json(
-                    {
-                        "type": "tool_result",
-                        "tool_id": call.tool_id,
-                        "tool_name": call.tool_name,
-                        "output": result.output,
-                        "is_error": result.is_error,
-                    }
-                )
-
-            conversation_manager.add_tool_results_message(result_blocks)
-            phase = "second"
-
-            await run_stream(second_state, None, send_tool_events=False)
-
-            final_text = second_state["text"] or "(工具已执行完成)"
-            conversation_manager.add_assistant_message(
-                final_text,
-                second_state["thinking"] or None,
-                thinking_blocks=second_state["thinking_blocks"],
-            )
-            assistant_saved = True
-
-            await websocket.send_json(
-                {
-                    "type": "done",
-                    "usage": {
-                        "input_tokens": first_state["input_tokens"]
-                        + second_state["input_tokens"],
-                        "output_tokens": first_state["output_tokens"]
-                        + second_state["output_tokens"],
-                    },
-                    "cancelled": False,
-                }
-            )
         except asyncio.CancelledError:
-            if assistant_saved:
-                pass
-            elif phase == "second" and second_state["text"]:
-                conversation_manager.add_assistant_message(
-                    second_state["text"],
-                    second_state["thinking"] or None,
-                    thinking_blocks=second_state["thinking_blocks"],
-                )
-            elif phase == "first" and first_state["text"] and not tool_assistant_saved:
-                conversation_manager.add_assistant_message(
-                    first_state["text"],
-                    first_state["thinking"] or None,
-                    thinking_blocks=first_state["thinking_blocks"],
-                )
-            else:
-                conversation_manager.rollback_to(checkpoint)
+            if conversation_manager.pop_last_if_user() is not None:
+                _rewrite_current_session()
             with contextlib.suppress(Exception):
-                await websocket.send_json(
+                await _broadcast(
                     {
                         "type": "done",
-                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "usage": dict(app.state.total_usage),
                         "cancelled": True,
+                        "stop_reason": "cancelled",
+                        "total_turns": turns_completed,
                     }
                 )
             raise
-        except Exception as exc:  # noqa: BLE001 - 单轮失败不能拖垮服务
-            if assistant_saved:
-                pass
-            elif phase == "second" and second_state["text"]:
-                conversation_manager.add_assistant_message(
-                    second_state["text"],
-                    second_state["thinking"] or None,
-                    thinking_blocks=second_state["thinking_blocks"],
-                )
-            elif phase == "first" and first_state["text"] and not tool_assistant_saved:
-                conversation_manager.add_assistant_message(
-                    first_state["text"],
-                    first_state["thinking"] or None,
-                    thinking_blocks=first_state["thinking_blocks"],
-                )
-            else:
-                conversation_manager.rollback_to(checkpoint)
+        except Exception as exc:  # noqa: BLE001 - 兜底，避免任务静默崩溃
             with contextlib.suppress(Exception):
-                await websocket.send_json({"type": "error", "message": str(exc)})
+                await _broadcast({"type": "error", "message": str(exc)})
         finally:
-            app.state.active_task = None
+            if app.state.active_task is current_task:
+                app.state.active_task = None
+                app.state.cancel_event = None
+                app.state.active_events = []
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.accept()
+        app.state.connections.add(websocket)
         try:
             while True:
                 raw = await websocket.receive_text()
                 try:
                     data = json.loads(raw)
                 except json.JSONDecodeError:
-                    await websocket.send_json({"type": "error", "message": "无效的 JSON 消息"})
+                    await websocket.send_json(
+                        {"type": "error", "message": "无效的 JSON 消息"}
+                    )
                     continue
                 if not isinstance(data, dict):
-                    await websocket.send_json({"type": "error", "message": "消息格式不正确"})
+                    await websocket.send_json(
+                        {"type": "error", "message": "消息格式不正确"}
+                    )
                     continue
 
                 message_type = data.get("type")
                 if message_type == "ping":
                     await websocket.send_json({"type": "pong"})
                 elif message_type == "cancel":
+                    # 协作式取消 + 强制中断，覆盖慢流与长耗时工具。
                     if _is_generating(app):
-                        app.state.active_task.cancel()
+                        if app.state.cancel_event is not None:
+                            app.state.cancel_event.set()
+                        task = app.state.active_task
+                        if task is not None and not task.done():
+                            task.cancel()
                 elif message_type == "chat":
                     content = data.get("content")
                     if not isinstance(content, str) or not content.strip():
-                        await websocket.send_json({"type": "error", "message": "消息不能为空"})
+                        await websocket.send_json(
+                            {"type": "error", "message": "消息不能为空"}
+                        )
+                        continue
+                    effort = data.get("effort", "medium")
+                    if effort not in ("low", "medium", "high"):
+                        await websocket.send_json(
+                            {"type": "error", "message": f"无效的 effort: {effort}"}
+                        )
                         continue
                     if _is_generating(app):
                         await websocket.send_json(
                             {"type": "error", "message": "正在生成回复，请等待或点击停止"}
                         )
                         continue
-                    app.state.active_task = asyncio.create_task(_stream_reply(websocket, content))
+                    app.state.active_task = asyncio.create_task(
+                        _run_agent_turn(content, effort)
+                    )
                 else:
                     await websocket.send_json(
                         {"type": "error", "message": f"未知消息类型: {message_type}"}
                     )
         except WebSocketDisconnect:
-            if _is_generating(app):
-                app.state.active_task.cancel()
+            # 关键：断线只移除连接，绝不取消后台任务。
+            pass
+        finally:
+            app.state.connections.discard(websocket)
 
     return app
 

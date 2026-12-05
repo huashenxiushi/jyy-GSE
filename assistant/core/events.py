@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass(frozen=True)
@@ -72,4 +72,95 @@ StreamEvent = (
     | ToolCallDelta
     | ToolCallComplete
     | StreamEnd
+)
+
+
+# ---------------------------------------------------------------------------
+# 高层 Agent 事件：Agent 引擎只产出这些事件，与 Web / CLI 完全解耦。
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AgentThinkingDelta:
+    """Agent 转发的一条思考增量。"""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class AgentTextDelta:
+    """Agent 转发的一条正文增量。"""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class AgentToolCallStart:
+    """模型开始发起工具调用。"""
+
+    tool_id: str
+    tool_name: str
+
+
+@dataclass(frozen=True)
+class AgentToolUse:
+    """即将执行某个工具（参数已解析）。"""
+
+    tool_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class AgentToolResult:
+    """单个工具执行完成。"""
+
+    tool_id: str
+    tool_name: str
+    output: str
+    is_error: bool
+    elapsed: float
+
+
+@dataclass(frozen=True)
+class AgentTurnComplete:
+    """一轮 LLM 调用结束（用于前端展示多轮进度）。"""
+
+    turn: int
+    input_tokens: int
+    output_tokens: int
+
+
+@dataclass(frozen=True)
+class AgentLoopComplete:
+    """整个 ReAct 循环结束。"""
+
+    total_turns: int
+    total_input_tokens: int
+    total_output_tokens: int
+    stop_reason: Literal[
+        "completed",
+        "max_iterations",
+        "cancelled",
+        "consecutive_tool_errors",
+        "error",
+    ]
+
+
+@dataclass(frozen=True)
+class AgentError:
+    """Agent 级错误（由上层决定如何展示与回滚）。"""
+
+    message: str
+
+
+AgentEvent = (
+    AgentThinkingDelta
+    | AgentTextDelta
+    | AgentToolCallStart
+    | AgentToolUse
+    | AgentToolResult
+    | AgentTurnComplete
+    | AgentLoopComplete
+    | AgentError
 )

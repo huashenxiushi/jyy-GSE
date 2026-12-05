@@ -1,0 +1,447 @@
+"""Agent ReAct 循环、工具分批与 Plan Mode 单元测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncGenerator
+from typing import Any, cast
+
+from pydantic import BaseModel
+
+from assistant.core.agent import (
+    EFFORT_MAX_ITERATIONS,
+    PLAN_MODE_PROMPT,
+    Agent,
+    StreamCollector,
+    partition_tool_calls,
+)
+from assistant.core.client import LLMClient
+from assistant.core.config import ProviderConfig
+from assistant.core.conversation import ConversationManager
+from assistant.core.events import (
+    AgentError,
+    AgentLoopComplete,
+    AgentTextDelta,
+    AgentToolCallStart,
+    AgentToolResult,
+    AgentToolUse,
+    AgentTurnComplete,
+    StreamEnd,
+    StreamEvent,
+    TextDelta,
+    ToolCallComplete,
+    ToolCallStart,
+)
+from assistant.core.tools.base import Tool, ToolResult
+from assistant.core.tools.registry import ToolRegistry, create_default_registry
+
+
+class ScriptedClient(LLMClient):
+    """按调用顺序回放预设事件的 Fake 客户端。"""
+
+    def __init__(
+        self,
+        provider: ProviderConfig,
+        responses: list[list[StreamEvent]],
+        delay: float = 0.0,
+        error: Exception | None = None,
+    ) -> None:
+        super().__init__(provider)
+        self.responses = [list(response) for response in responses]
+        self.delay = delay
+        self.error = error
+        self.calls: list[list[dict]] = []
+        self.tools_passed: list[list[dict] | None] = []
+        self.system_prompts: list[str] = []
+
+    async def stream_chat(
+        self,
+        messages: list[dict],
+        system_prompt: str = "",
+        tools: list[dict] | None = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        self.calls.append(messages)
+        self.tools_passed.append(tools)
+        self.system_prompts.append(system_prompt)
+
+        if self.error is not None:
+            raise self.error
+
+        index = len(self.calls) - 1
+        selected = self.responses[min(index, len(self.responses) - 1)]
+        for event in selected:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            yield event
+
+    async def aclose(self) -> None:
+        return None
+
+
+class SlowParams(BaseModel):
+    tag: str = "default"
+
+
+class SlowReadTool(Tool):
+    name = "slow_read"
+    description = "用于测试并发与取消的只读工具"
+    params_model = SlowParams
+    category = "read"
+    is_concurrency_safe = True
+
+    def __init__(self, work_dir, delay: float = 0.0) -> None:
+        super().__init__(work_dir)
+        self.delay = delay
+
+    async def execute(self, params: BaseModel) -> ToolResult:
+        parsed = cast(SlowParams, params)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return ToolResult(output=f"done:{parsed.tag}")
+
+
+def make_provider() -> ProviderConfig:
+    return ProviderConfig(
+        name="fake",
+        protocol="openai",
+        model="fake-model",
+        base_url="https://example.com",
+        api_key="fake-key",
+        thinking=False,
+    )
+
+
+def make_conversation(content: str = "开始") -> ConversationManager:
+    conversation = ConversationManager()
+    conversation.add_user_message(content)
+    return conversation
+
+
+async def collect_events(agent: Agent, conversation: ConversationManager, **kwargs: Any):
+    return [event async for event in agent.run(conversation, **kwargs)]
+
+
+async def test_react_chain_runs_three_turns_and_saves_messages(tmp_path):
+    (tmp_path / "alpha.py").write_text("print('hi')", encoding="utf-8")
+    registry = create_default_registry(tmp_path)
+    responses = [
+        [
+            ToolCallStart(tool_id="call_1", tool_name="glob"),
+            ToolCallComplete(
+                tool_id="call_1",
+                tool_name="glob",
+                arguments={"pattern": "**/*.py"},
+            ),
+            StreamEnd(input_tokens=10, output_tokens=2, finish_reason="tool_calls"),
+        ],
+        [
+            ToolCallStart(tool_id="call_2", tool_name="read_file"),
+            ToolCallComplete(
+                tool_id="call_2",
+                tool_name="read_file",
+                arguments={"file_path": "alpha.py"},
+            ),
+            StreamEnd(input_tokens=20, output_tokens=3, finish_reason="tool_calls"),
+        ],
+        [
+            TextDelta(text="总结："),
+            TextDelta(text="项目里有一个 Python 文件。"),
+            StreamEnd(input_tokens=30, output_tokens=4),
+        ],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation("帮我调研一下")
+    saved = []
+    agent = Agent(client, registry, "openai", on_message=saved.append)
+
+    events = await collect_events(agent, conversation)
+
+    tool_starts = [event for event in events if isinstance(event, AgentToolCallStart)]
+    tool_uses = [event for event in events if isinstance(event, AgentToolUse)]
+    tool_results = [event for event in events if isinstance(event, AgentToolResult)]
+    turn_completes = [event for event in events if isinstance(event, AgentTurnComplete)]
+    assert [event.tool_name for event in tool_starts] == ["glob", "read_file"]
+    assert [event.tool_name for event in tool_uses] == ["glob", "read_file"]
+    assert [event.is_error for event in tool_results] == [False, False]
+    assert [event.turn for event in turn_completes] == [1, 2, 3]
+
+    final = events[-1]
+    assert isinstance(final, AgentLoopComplete)
+    assert final.stop_reason == "completed"
+    assert final.total_turns == 3
+    assert (final.total_input_tokens, final.total_output_tokens) == (60, 9)
+
+    assert [message.role for message in conversation.get_messages()] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert conversation.get_messages()[-1].content.startswith("总结")
+    # assistant(tool_uses) + tool_results 各两轮 + 最终答复
+    assert len(saved) == 5
+    assert all(client.tools_passed), "每一轮都应携带工具 Schema"
+
+
+def test_partition_tool_calls_groups_safe_calls_and_keeps_order():
+    registry = create_default_registry()
+    calls = [
+        ToolCallComplete("1", "read_file", {"file_path": "a"}),
+        ToolCallComplete("2", "read_file", {"file_path": "b"}),
+        ToolCallComplete("3", "edit_file", {"file_path": "c", "old_text": "a", "new_text": "b"}),
+        ToolCallComplete("4", "read_file", {"file_path": "d"}),
+    ]
+
+    batches = partition_tool_calls(calls, registry)
+
+    assert [
+        (batch.concurrent, [call.tool_id for call in batch.calls])
+        for batch in batches
+    ] == [(True, ["1", "2"]), (False, ["3"]), (True, ["4"])]
+
+
+def test_partition_tool_calls_treats_parse_error_as_serial():
+    registry = create_default_registry()
+    calls = [
+        ToolCallComplete("1", "read_file", {}, parse_error="bad json"),
+        ToolCallComplete("2", "read_file", {"file_path": "a"}),
+    ]
+
+    batches = partition_tool_calls(calls, registry)
+
+    assert [(batch.concurrent, [call.tool_id for call in batch.calls]) for batch in batches] == [
+        (False, ["1"]),
+        (True, ["2"]),
+    ]
+
+
+async def test_concurrent_read_only_tools_are_faster_and_keep_order(tmp_path):
+    registry = ToolRegistry()
+    registry.register(SlowReadTool(tmp_path, delay=0.2))
+    responses = [
+        [
+            ToolCallComplete("call_1", "slow_read", {"tag": "a"}),
+            ToolCallComplete("call_2", "slow_read", {"tag": "b"}),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="完成"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai")
+
+    started = time.perf_counter()
+    events = await collect_events(agent, conversation)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 0.35, f"两个 0.2s 只读工具应并发执行，实际耗时 {elapsed:.3f}s"
+    results = [event for event in events if isinstance(event, AgentToolResult)]
+    assert [result.output for result in results] == ["done:a", "done:b"]
+
+
+async def test_max_iterations_stop(tmp_path):
+    registry = ToolRegistry()
+    registry.register(SlowReadTool(tmp_path))
+    responses = [
+        [
+            ToolCallComplete("call_1", "slow_read", {"tag": "a"}),
+            StreamEnd(finish_reason="tool_calls"),
+        ]
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai", max_iterations=2)
+
+    events = await collect_events(agent, conversation)
+
+    assert isinstance(events[-2], AgentError)
+    assert "最大迭代轮次上限（2 轮）" in events[-2].message
+    final = events[-1]
+    assert isinstance(final, AgentLoopComplete)
+    assert final.stop_reason == "max_iterations"
+    assert final.total_turns == 2
+
+
+async def test_effort_low_maps_to_ten_iterations(tmp_path):
+    assert EFFORT_MAX_ITERATIONS == {"low": 10, "medium": 20, "high": 40}
+
+    registry = ToolRegistry()
+    registry.register(SlowReadTool(tmp_path))
+    responses = [
+        [
+            ToolCallComplete("call_1", "slow_read", {"tag": "a"}),
+            StreamEnd(finish_reason="tool_calls"),
+        ]
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai")
+
+    events = await collect_events(agent, conversation, effort="low")
+
+    final = events[-1]
+    assert isinstance(final, AgentLoopComplete)
+    assert final.stop_reason == "max_iterations"
+    assert final.total_turns == 10
+
+
+async def test_cancel_event_keeps_tool_pairing(tmp_path):
+    registry = ToolRegistry()
+    registry.register(SlowReadTool(tmp_path, delay=0.05))
+    responses = [
+        [
+            ToolCallComplete("call_1", "slow_read", {"tag": "a"}),
+            StreamEnd(finish_reason="tool_calls"),
+        ]
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai")
+    cancel_event = asyncio.Event()
+
+    events = []
+    async for event in agent.run(conversation, cancel_event=cancel_event):
+        events.append(event)
+        if isinstance(event, AgentToolUse):
+            cancel_event.set()
+
+    final = events[-1]
+    assert isinstance(final, AgentLoopComplete)
+    assert final.stop_reason == "cancelled"
+
+    messages = conversation.get_messages()
+    assert [message.role for message in messages] == ["user", "assistant", "user"]
+    assert messages[1].tool_uses[0].tool_use_id == "call_1"
+    assert messages[2].tool_results[0].tool_use_id == "call_1"
+    assert messages[2].tool_results[0].is_error is True
+
+
+async def test_consecutive_tool_errors_stop_after_three_turns(tmp_path):
+    registry = create_default_registry(tmp_path)
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "read_file",
+                {"file_path": "missing.txt"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ]
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai")
+
+    events = await collect_events(agent, conversation)
+
+    assert isinstance(events[-2], AgentError)
+    assert "连续多次工具调用失败" in events[-2].message
+    final = events[-1]
+    assert isinstance(final, AgentLoopComplete)
+    assert final.stop_reason == "consecutive_tool_errors"
+    assert final.total_turns == 3
+
+
+async def test_llm_error_produces_error_and_stop_reason(tmp_path):
+    registry = create_default_registry(tmp_path)
+    client = ScriptedClient(
+        make_provider(),
+        responses=[],
+        error=RuntimeError("boom"),
+    )
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai")
+
+    events = await collect_events(agent, conversation)
+
+    assert isinstance(events[0], AgentError)
+    assert "boom" in events[0].message
+    final = events[-1]
+    assert isinstance(final, AgentLoopComplete)
+    assert final.stop_reason == "error"
+    # Agent 不负责回滚 user 消息（由上层/服务端处理）
+    assert [message.role for message in conversation.get_messages()] == ["user"]
+
+
+async def test_stream_collector_accumulates_response():
+    from assistant.core.events import AgentThinkingDelta, ThinkingComplete, ThinkingDelta
+
+    collector = StreamCollector()
+
+    async def stream():
+        yield ThinkingDelta(text="想")
+        yield ThinkingComplete(thinking="想清楚了", signature="sig")
+        yield TextDelta(text="答")
+        yield ToolCallComplete("call_1", "read_file", {"file_path": "a"})
+        yield StreamEnd(input_tokens=5, output_tokens=6, finish_reason="tool_calls")
+
+    forwarded = [event async for event in collector.consume(stream())]
+    assert isinstance(forwarded[0], AgentThinkingDelta)
+    assert isinstance(forwarded[1], AgentTextDelta)
+    assert collector.response.text == "答"
+    assert collector.response.thinking == "想"
+    assert collector.response.tool_calls[0].tool_id == "call_1"
+    assert (collector.response.input_tokens, collector.response.output_tokens) == (5, 6)
+
+
+async def test_plan_mode_exposes_only_read_only_tools(tmp_path):
+    registry = create_default_registry(tmp_path)
+    client = ScriptedClient(
+        make_provider(),
+        responses=[[TextDelta(text="只读计划"), StreamEnd()]],
+    )
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai", mode="plan")
+
+    events = await collect_events(agent, conversation)
+
+    schemas = client.tools_passed[0] or []
+    names = {schema["function"]["name"] for schema in schemas}
+    assert names == {"read_file", "glob", "grep"}
+    assert PLAN_MODE_PROMPT in client.system_prompts[0]
+    assert isinstance(events[-1], AgentLoopComplete)
+
+
+async def test_default_mode_exposes_all_six_tools(tmp_path):
+    registry = create_default_registry(tmp_path)
+    client = ScriptedClient(
+        make_provider(),
+        responses=[[TextDelta(text="普通模式"), StreamEnd()]],
+    )
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai")
+
+    await collect_events(agent, conversation)
+
+    schemas = client.tools_passed[0] or []
+    assert len(schemas) == 6
+    assert PLAN_MODE_PROMPT not in client.system_prompts[0]
+
+
+async def test_plan_mode_blocks_write_tool(tmp_path):
+    target = tmp_path / "blocked.txt"
+    registry = create_default_registry(tmp_path)
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "blocked.txt", "content": "should not be written"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已拦截"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation()
+    agent = Agent(client, registry, "openai", mode="plan")
+
+    events = await collect_events(agent, conversation)
+
+    result = next(event for event in events if isinstance(event, AgentToolResult))
+    assert result.is_error is True
+    assert "not allowed in plan mode" in result.output
+    assert not target.exists()
