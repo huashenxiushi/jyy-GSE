@@ -667,6 +667,243 @@
       box-shadow: var(--shadow);
     }
 
+    .kb-cite {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin: 0 2px;
+      padding: 1px 7px;
+      border: 1px solid #bfdbfe;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: var(--accent-strong);
+      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      cursor: pointer;
+      vertical-align: baseline;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .kb-cite:hover {
+      background: #dbeafe;
+      border-color: var(--accent);
+    }
+
+    .kb-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 45;
+      background: rgba(15, 23, 42, 0.24);
+    }
+
+    .kb-drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 50;
+      width: min(440px, 100vw);
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      box-shadow: -8px 0 30px rgba(15, 23, 42, 0.12);
+    }
+
+    .kb-drawer[hidden],
+    .kb-backdrop[hidden] {
+      display: none;
+    }
+
+    .kb-head {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: calc(12px + env(safe-area-inset-top)) 14px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .kb-head-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .kb-head-title h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .kb-stats {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #f1f5f9;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .kb-toolbar {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: #f8fafc;
+    }
+
+    .kb-search {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--panel);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .kb-search:focus { border-color: var(--accent); }
+
+    .kb-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 12px 14px calc(16px + env(safe-area-inset-bottom));
+    }
+
+    .kb-empty {
+      padding: 28px 14px;
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.65;
+      text-align: center;
+    }
+
+    .kb-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kb-card {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      background: var(--panel);
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .kb-card:hover {
+      border-color: #93c5fd;
+      background: #f8fafc;
+    }
+
+    .kb-card-title {
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    .kb-card-meta {
+      margin-top: 4px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .kb-tag {
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: var(--accent-strong);
+      font-size: 11px;
+    }
+
+    .kb-card-summary {
+      margin-top: 6px;
+      color: #475569;
+      font-size: 12.5px;
+      line-height: 1.5;
+      word-break: break-word;
+    }
+
+    .kb-reader-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .kb-reader-path {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      font-size: 12px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .kb-lines {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fafafa;
+      overflow: hidden;
+      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+
+    .kb-line {
+      display: flex;
+      gap: 10px;
+      padding: 1px 10px;
+    }
+
+    .kb-line.highlight {
+      background: #fef3c7;
+    }
+
+    .kb-lineno {
+      flex: 0 0 38px;
+      text-align: right;
+      color: #94a3b8;
+      user-select: none;
+    }
+
+    .kb-linetext {
+      flex: 1 1 auto;
+      min-width: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    @media (min-width: 960px) {
+      .kb-backdrop {
+        display: none;
+      }
+    }
+
     @media (min-width: 720px) {
       .topbar,
       .composer {
@@ -773,6 +1010,7 @@
             </button>
           </div>
         </div>
+        <button id="kbToggleBtn" class="ghost-btn" type="button">知识库</button>
         <select id="sessionSelect" aria-label="历史会话"></select>
         <button id="newSessionBtn" class="ghost-btn" type="button">+ 新会话</button>
         <select id="providerSelect" aria-label="选择模型"></select>
@@ -787,6 +1025,28 @@
       <button id="sendBtn" class="send-btn" type="button">发送</button>
     </footer>
   </div>
+
+  <div id="kbBackdrop" class="kb-backdrop" hidden></div>
+  <aside id="kbDrawer" class="kb-drawer" aria-label="个人知识库" hidden>
+    <div class="kb-head">
+      <div class="kb-head-title">
+        <h2>个人知识库</h2>
+        <span id="kbStats" class="kb-stats">0 篇 · 0 块</span>
+      </div>
+      <button id="kbCloseBtn" class="ghost-btn" type="button" aria-label="关闭知识库">关闭</button>
+    </div>
+    <div class="kb-toolbar">
+      <input
+        id="kbSearchInput"
+        class="kb-search"
+        type="search"
+        placeholder="搜索个人笔记（支持中文关键词）..."
+        aria-label="搜索个人知识库"
+      >
+      <button id="kbReindexBtn" class="ghost-btn" type="button">刷新索引</button>
+    </div>
+    <div id="kbBody" class="kb-body"></div>
+  </aside>
 
   <div id="toast" class="toast" role="alert" hidden></div>
 
@@ -807,6 +1067,14 @@
     const modeMenu = document.getElementById("modeMenu");
     const statusDot = document.getElementById("statusDot");
     const toastEl = document.getElementById("toast");
+    const kbToggleBtn = document.getElementById("kbToggleBtn");
+    const kbDrawer = document.getElementById("kbDrawer");
+    const kbBackdrop = document.getElementById("kbBackdrop");
+    const kbCloseBtn = document.getElementById("kbCloseBtn");
+    const kbStatsEl = document.getElementById("kbStats");
+    const kbSearchInput = document.getElementById("kbSearchInput");
+    const kbReindexBtn = document.getElementById("kbReindexBtn");
+    const kbBodyEl = document.getElementById("kbBody");
 
     let socket = null;
     let reconnectTimer = null;
@@ -816,6 +1084,10 @@
     let currentMode = "default";
     let currentSessionId = "";
     let toastTimer = null;
+    let kbSearchTimer = null;
+    let kbDocsCache = [];
+    let kbRequestSeq = 0;
+    let kbStatsLoaded = false;
 
     /* ---------- 轻量 Markdown 渲染（转义优先，防 XSS） ---------- */
 
@@ -830,6 +1102,25 @@
 
     function renderInline(text) {
       let out = escapeHtml(text);
+      out = out.replace(
+        /(`)?\[(?:来源|KB)[:：]\s*knowledge\/([A-Za-z0-9_\u4e00-\u9fff./-]+):(\d+)(?:-(\d+))?\]\1/g,
+        (_, _tick, relPath, start, end) => {
+          const endNum = end || start;
+          const safePath = escapeHtml(relPath);
+          const label = safePath + ":" + start + (end ? "-" + end : "");
+          return (
+            '<button type="button" class="kb-cite" data-kb-path="' +
+            safePath +
+            '" data-kb-start="' +
+            start +
+            '" data-kb-end="' +
+            endNum +
+            '">来源: ' +
+            label +
+            "</button>"
+          );
+        }
+      );
       out = out.replace(/`([^`\n]+)`/g, (_, code) => "<code>" + code + "</code>");
       out = out.replace(/\*\*([^*\n]+)\*\*/g, (_, strong) => "<strong>" + strong + "</strong>");
       return out;
@@ -1719,9 +2010,280 @@
     });
 
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !modeMenu.hidden) {
-        closeModeMenu();
-        modeTrigger.focus();
+      if (event.key === "Escape") {
+        if (!modeMenu.hidden) {
+          closeModeMenu();
+          modeTrigger.focus();
+        }
+        if (!kbDrawer.hidden) {
+          closeKbDrawer();
+        }
+      }
+    });
+
+    /* ---------- Notebook 轻量知识库面板 ---------- */
+
+    function openKbDrawer() {
+      kbDrawer.hidden = false;
+      kbBackdrop.hidden = false;
+      if (!kbSearchInput.value.trim()) {
+        loadKnowledgeList();
+      }
+    }
+
+    function closeKbDrawer() {
+      kbDrawer.hidden = true;
+      kbBackdrop.hidden = true;
+    }
+
+    function renderKnowledgeList(docs) {
+      if (!docs || docs.length === 0) {
+        kbBodyEl.innerHTML =
+          '<div class="kb-empty">知识库暂无 Markdown 笔记。<br>将 <code>.md</code> 笔记放入项目 <code>knowledge/</code> 目录，或让助手帮你整理写入，点击「刷新索引」即可检索与溯源。</div>';
+        return;
+      }
+
+      const list = document.createElement("div");
+      list.className = "kb-list";
+      for (const doc of docs) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "kb-card";
+        const tagsHtml = (doc.tags || [])
+          .map((tag) => '<span class="kb-tag">' + escapeHtml(tag) + "</span>")
+          .join("");
+        card.innerHTML =
+          '<div class="kb-card-title">' +
+          escapeHtml(doc.title) +
+          "</div>" +
+          '<div class="kb-card-meta"><span>' +
+          escapeHtml(doc.rel_path) +
+          "</span><span>" +
+          doc.line_count +
+          " 行</span>" +
+          tagsHtml +
+          "</div>" +
+          (doc.summary
+            ? '<div class="kb-card-summary">' + escapeHtml(doc.summary) + "</div>"
+            : "");
+        card.addEventListener("click", () => openKnowledgeDoc(doc.rel_path, null, null));
+        list.appendChild(card);
+      }
+      kbBodyEl.innerHTML = "";
+      kbBodyEl.appendChild(list);
+    }
+
+    function renderKnowledgeHits(query, hits) {
+      if (!hits || hits.length === 0) {
+        kbBodyEl.innerHTML =
+          '<div class="kb-empty">未找到与「' +
+          escapeHtml(query) +
+          '」匹配的片段。<br>可尝试更简短的关键词。</div>';
+        return;
+      }
+
+      const list = document.createElement("div");
+      list.className = "kb-list";
+      for (const hit of hits) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "kb-card";
+        const heading = hit.heading_path
+          ? " · " + escapeHtml(hit.heading_path)
+          : "";
+        card.innerHTML =
+          '<div class="kb-card-title">' +
+          escapeHtml(hit.title) +
+          heading +
+          "</div>" +
+          '<div class="kb-card-meta"><span class="kb-tag">' +
+          escapeHtml(hit.citation) +
+          "</span><span>相关度 " +
+          Number(hit.score).toFixed(2) +
+          "</span></div>" +
+          '<div class="kb-card-summary">' +
+          escapeHtml(hit.snippet) +
+          "</div>";
+        card.addEventListener("click", () =>
+          openKnowledgeDoc(hit.rel_path, hit.start_line, hit.end_line)
+        );
+        list.appendChild(card);
+      }
+      kbBodyEl.innerHTML = "";
+      kbBodyEl.appendChild(list);
+    }
+
+    async function refreshKbStatsOnly() {
+      try {
+        const data = await apiFetch("/api/knowledge");
+        kbDocsCache = data.documents || [];
+        kbStatsLoaded = true;
+        kbStatsEl.textContent =
+          (data.total_docs || 0) + " 篇 · " + (data.total_chunks || 0) + " 块";
+      } catch {
+        // 统计刷新失败不阻断原文阅读
+      }
+    }
+
+    async function loadKnowledgeList() {
+      const seq = ++kbRequestSeq;
+      try {
+        const data = await apiFetch("/api/knowledge");
+        kbDocsCache = data.documents || [];
+        kbStatsLoaded = true;
+        kbStatsEl.textContent =
+          (data.total_docs || 0) + " 篇 · " + (data.total_chunks || 0) + " 块";
+        if (seq !== kbRequestSeq) return;
+        renderKnowledgeList(kbDocsCache);
+      } catch (error) {
+        if (seq === kbRequestSeq) showToast(error.message);
+      }
+    }
+
+    async function runKnowledgeSearch(query) {
+      const seq = ++kbRequestSeq;
+      const trimmed = query.trim();
+      if (!trimmed) {
+        renderKnowledgeList(kbDocsCache);
+        return;
+      }
+      try {
+        const data = await apiFetch(
+          "/api/knowledge/search?q=" + encodeURIComponent(trimmed) + "&top_k=8"
+        );
+        if (seq !== kbRequestSeq) return;
+        renderKnowledgeHits(trimmed, data.hits || []);
+      } catch (error) {
+        if (seq === kbRequestSeq) showToast(error.message);
+      }
+    }
+
+    async function openKnowledgeDoc(relPath, highlightStart, highlightEnd) {
+      const seq = ++kbRequestSeq;
+      if (kbDrawer.hidden) {
+        kbDrawer.hidden = false;
+        kbBackdrop.hidden = false;
+      }
+      if (!kbStatsLoaded) {
+        refreshKbStatsOnly();
+      }
+      try {
+        const data = await apiFetch(
+          "/api/knowledge/doc?path=" + encodeURIComponent(relPath)
+        );
+        if (seq !== kbRequestSeq) return;
+        const bar = document.createElement("div");
+        bar.className = "kb-reader-bar";
+        const backBtn = document.createElement("button");
+        backBtn.type = "button";
+        backBtn.className = "ghost-btn";
+        backBtn.textContent = "← 返回";
+        backBtn.addEventListener("click", () => {
+          const q = kbSearchInput.value.trim();
+          if (q) {
+            runKnowledgeSearch(q);
+          } else {
+            loadKnowledgeList();
+          }
+        });
+        const pathLabel = document.createElement("div");
+        pathLabel.className = "kb-reader-path";
+        const rangeSuffix =
+          highlightStart && highlightEnd
+            ? ":" + highlightStart + "-" + highlightEnd
+            : "";
+        pathLabel.textContent = "knowledge/" + data.meta.rel_path + rangeSuffix;
+        pathLabel.title = pathLabel.textContent;
+        bar.appendChild(backBtn);
+        bar.appendChild(pathLabel);
+
+        const linesWrap = document.createElement("div");
+        linesWrap.className = "kb-lines";
+        let firstHighlight = null;
+        for (const item of data.lines || []) {
+          const row = document.createElement("div");
+          row.className = "kb-line";
+          if (
+            highlightStart !== null &&
+            highlightEnd !== null &&
+            item.line >= highlightStart &&
+            item.line <= highlightEnd
+          ) {
+            row.classList.add("highlight");
+            if (!firstHighlight) firstHighlight = row;
+          }
+          const num = document.createElement("span");
+          num.className = "kb-lineno";
+          num.textContent = String(item.line);
+          const txt = document.createElement("span");
+          txt.className = "kb-linetext";
+          txt.textContent = item.text;
+          row.appendChild(num);
+          row.appendChild(txt);
+          linesWrap.appendChild(row);
+        }
+
+        kbBodyEl.innerHTML = "";
+        kbBodyEl.appendChild(bar);
+        kbBodyEl.appendChild(linesWrap);
+        if (firstHighlight) {
+          firstHighlight.scrollIntoView({ block: "center" });
+        }
+      } catch (error) {
+        if (seq === kbRequestSeq) showToast(error.message);
+      }
+    }
+
+    kbToggleBtn.addEventListener("click", () => {
+      if (kbDrawer.hidden) {
+        openKbDrawer();
+      } else {
+        closeKbDrawer();
+      }
+    });
+
+    kbCloseBtn.addEventListener("click", closeKbDrawer);
+    kbBackdrop.addEventListener("click", closeKbDrawer);
+
+    kbSearchInput.addEventListener("input", () => {
+      if (kbSearchTimer) clearTimeout(kbSearchTimer);
+      kbSearchTimer = setTimeout(() => {
+        runKnowledgeSearch(kbSearchInput.value);
+      }, 200);
+    });
+
+    kbReindexBtn.addEventListener("click", async () => {
+      kbReindexBtn.disabled = true;
+      try {
+        const data = await apiFetch("/api/knowledge/reindex", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force: false }),
+        });
+        const stats = data.stats || {};
+        kbStatsLoaded = true;
+        kbStatsEl.textContent =
+          (stats.total_docs || 0) + " 篇 · " + (stats.total_chunks || 0) + " 块";
+        if (kbSearchInput.value.trim()) {
+          await runKnowledgeSearch(kbSearchInput.value);
+        } else {
+          await loadKnowledgeList();
+        }
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        kbReindexBtn.disabled = false;
+      }
+    });
+
+    messagesEl.addEventListener("click", (event) => {
+      const btn = event.target.closest(".kb-cite");
+      if (!btn) return;
+      const relPath = btn.dataset.kbPath;
+      const start = Number(btn.dataset.kbStart) || null;
+      const end = Number(btn.dataset.kbEnd) || start;
+      if (relPath) {
+        openKnowledgeDoc(relPath, start, end);
       }
     });
 

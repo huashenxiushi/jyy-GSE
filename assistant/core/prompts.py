@@ -101,7 +101,8 @@ USING_TOOLS_SECTION = PromptSection(
         "- 优先使用 read_file / edit_file / write_file / glob / grep，而不是用 run_shell 完成同样的文件操作。\n"
         "- 独立的只读工具调用可以并行；有副作用的工具按顺序执行。\n"
         "- 遇到可复用流程时调用 load_skill 获取完整 SOP。\n"
-        "- 用户纠正偏好或提供长期有效信息时，调用 save_memory 记录。"
+        "- 涉及用户个人笔记、课程资料、办事攻略或归档文档时，优先调用 search_knowledge 检索 knowledge/ 个人知识库，必要时用 read_file 查看完整上下文，更新或整理笔记复用 write_file / edit_file。\n"
+        "- 用户纠正偏好、表达习惯或提供当前短期焦点时，调用 save_memory 记录；不要把长篇参考资料塞进记忆层。"
     ),
 )
 
@@ -112,6 +113,7 @@ TONE_STYLE_SECTION = PromptSection(
         "表达风格：\n"
         "- 简洁、清晰、直接，先给结论和关键进展。\n"
         "- 引用代码或资料时附带 `file_path:line_number`，便于用户核对。\n"
+        "- 凡依据 search_knowledge 检索到的个人知识库内容作答，必须在对应句末或文末附带 `[来源: knowledge/<rel_path>:<start_line>-<end_line>]`，严禁编造不存在的路径或行号。\n"
         "- 不确定时明确说明假设，不要编造事实。"
     ),
 )

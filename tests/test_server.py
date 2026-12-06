@@ -132,6 +132,7 @@ def build_client(tmp_path):
             tool_registry=create_default_registry(tmp_path),
             sessions_dir=tmp_path / "sessions",
             user_data_dir=tmp_path / "user",
+            knowledge_dir=tmp_path / "knowledge",
         )
         return app, created
 
@@ -350,6 +351,8 @@ def test_tools_endpoint_lists_builtin_tools(build_client):
             "grep",
             "load_skill",
             "save_memory",
+            "search_knowledge",
+            "reindex_knowledge",
         }
 
         read_tool = next(tool for tool in data["tools"] if tool["name"] == "read_file")
@@ -441,9 +444,9 @@ def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
 
         fake = clients[0]
         assert fake.tools_passed[0] is not None
-        assert len(fake.tools_passed[0]) == 8
+        assert len(fake.tools_passed[0]) == 10
         assert fake.tools_passed[1] is not None
-        assert len(fake.tools_passed[1]) == 8
+        assert len(fake.tools_passed[1]) == 10
         second_round_messages = fake.calls[1]
         assert any(
             message.get("role") == "tool"
@@ -527,7 +530,7 @@ def test_ws_multi_turn_react_chain(build_client, tmp_path):
 
         fake = clients[0]
         assert len(fake.calls) == 3
-        assert all(tools is not None and len(tools) == 8 for tools in fake.tools_passed)
+        assert all(tools is not None and len(tools) == 10 for tools in fake.tools_passed)
 
 
 def test_state_active_events_clear_after_committed_turn(build_client, tmp_path):
@@ -637,7 +640,14 @@ def test_mode_switch_plan_limits_tools(build_client):
         names = {
             schema["function"]["name"] for schema in clients[0].tools_passed[0]
         }
-        assert names == {"read_file", "glob", "grep", "load_skill"}
+        assert names == {
+            "read_file",
+            "glob",
+            "grep",
+            "load_skill",
+            "search_knowledge",
+            "reindex_knowledge",
+        }
 
         assert client.post("/api/mode", json={"mode": "default"}).json() == {
             "mode": "default"
@@ -1037,3 +1047,115 @@ def test_save_memory_end_to_end_and_memory_endpoint(build_client, tmp_path):
         assert [entry["name"] for entry in memory["entries"]] == ["my-pref"]
         assert memory["entries"][0]["scope"] == "user"
         assert "my-pref" in memory["prompt_preview"]
+
+
+def test_knowledge_rest_endpoints_list_search_doc_and_reindex(build_client, tmp_path):
+    kb_dir = tmp_path / "knowledge"
+    (kb_dir / "nju").mkdir(parents=True)
+    (kb_dir / "nju" / "reimburse.md").write_text(
+        "---\n"
+        "title: 差旅报销指南\n"
+        "tags: [nju, 财务]\n"
+        "---\n\n"
+        "# 报销流程\n"
+        "出差结束后 30 天内提交发票。\n",
+        encoding="utf-8",
+    )
+
+    app, _ = build_client()
+    with TestClient(app) as client:
+        listed = client.get("/api/knowledge").json()
+        assert listed["total_docs"] == 1
+        assert listed["total_chunks"] == 1
+        assert listed["index_exists"] is True
+        assert listed["documents"][0]["rel_path"] == "nju/reimburse.md"
+        assert (kb_dir / "index.md").is_file()
+
+        searched = client.get(
+            "/api/knowledge/search",
+            params={"q": "发票", "tag": "财务", "prefix": "nju/"},
+        ).json()
+        assert len(searched["hits"]) == 1
+        hit = searched["hits"][0]
+        assert hit["citation"] == "knowledge/nju/reimburse.md:6-7"
+
+        doc = client.get(
+            "/api/knowledge/doc",
+            params={"path": "nju/reimburse.md", "start_line": 6, "end_line": 7},
+        ).json()
+        assert [item["line"] for item in doc["lines"]] == [6, 7]
+        assert "发票" in doc["lines"][1]["text"]
+
+        assert (
+            client.get("/api/knowledge/doc", params={"path": "../config.yaml"}).status_code
+            == 400
+        )
+        assert (
+            client.get("/api/knowledge/doc", params={"path": "missing.md"}).status_code
+            == 404
+        )
+
+        reindexed = client.post(
+            "/api/knowledge/reindex",
+            json={"force": True},
+        ).json()
+        assert reindexed["stats"]["total_docs"] == 1
+        assert reindexed["stats"]["indexed_docs"] == 1
+
+
+def test_search_knowledge_end_to_end_via_websocket(build_client, tmp_path):
+    kb_dir = tmp_path / "knowledge"
+    kb_dir.mkdir(parents=True)
+    (kb_dir / "faq.md").write_text(
+        "# 常用问题\n\n助研津贴需每月 10 号前找导师确认。\n",
+        encoding="utf-8",
+    )
+    responses = [
+        [
+            ToolCallComplete(
+                "call_kb_1",
+                "search_knowledge",
+                {"query": "助研津贴"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [
+            TextDelta(text="助研津贴需每月 10 号前找导师确认 [来源: knowledge/faq.md:1-3]。"),
+            StreamEnd(),
+        ],
+    ]
+    app, _ = build_client(responses=responses)
+
+    with TestClient(app) as client:
+        assert client.post("/api/mode", json={"mode": "plan"}).status_code == 200
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "助研津贴什么时候确认？"})
+            events = receive_until_done(websocket)
+
+        tool_result = next(
+            event for event in events if event["type"] == "tool_result"
+        )
+        assert tool_result["is_error"] is False
+        assert "[来源: knowledge/faq.md:1-3]" in tool_result["output"]
+        assert "每月 10 号前" in tool_result["output"]
+
+
+def test_switch_provider_keeps_knowledge_service_alive(build_client, tmp_path):
+    kb_dir = tmp_path / "knowledge"
+    kb_dir.mkdir(parents=True)
+    (kb_dir / "guide.md").write_text(
+        "# 切换模型回归\n\n切换 Provider 后知识库连接仍可用。\n",
+        encoding="utf-8",
+    )
+
+    app, _ = build_client()
+    with TestClient(app) as client:
+        assert client.post("/api/provider", json={"name": "fake-b"}).status_code == 200
+
+        listed = client.get("/api/knowledge")
+        assert listed.status_code == 200
+        assert listed.json()["total_docs"] == 1
+
+        searched = client.get("/api/knowledge/search", params={"q": "知识库连接"})
+        assert searched.status_code == 200
+        assert len(searched.json()["hits"]) == 1

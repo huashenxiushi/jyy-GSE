@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -45,6 +45,11 @@ from assistant.core.skills.loader import SkillLoader
 from assistant.core.tools.load_skill import LoadSkillTool
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 from assistant.core.tools.save_memory import SaveMemoryTool
+from assistant.integrations.knowledge import (
+    KnowledgeBaseService,
+    ReindexKnowledgeTool,
+    SearchKnowledgeTool,
+)
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 INDEX_FILE = WEB_DIR / "index.html"
@@ -73,6 +78,10 @@ class ApprovalRequest(BaseModel):
     action: ApprovalAction
     updated_arguments: dict[str, Any] | None = None
     feedback: str = ""
+
+
+class KnowledgeReindexRequest(BaseModel):
+    force: bool = False
 
 
 @dataclass
@@ -112,6 +121,8 @@ def create_app(
     memory_store: MemoryStore | None = None,
     skill_loader: SkillLoader | None = None,
     user_data_dir: str | Path | None = None,
+    knowledge_service: KnowledgeBaseService | None = None,
+    knowledge_dir: str | Path | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -156,6 +167,19 @@ def create_app(
     instructions = load_instructions(project_root, user_dir=user_root)
     active_skills: dict[str, str] = {}
 
+    if knowledge_service is None:
+        kb_dir = (
+            Path(knowledge_dir).expanduser().resolve()
+            if knowledge_dir is not None
+            else (project_root / "knowledge").resolve()
+        )
+        kb_db = (
+            user_root / "knowledge.db"
+            if user_data_dir is not None
+            else (project_root / ".assistant" / "knowledge.db")
+        )
+        knowledge_service = KnowledgeBaseService(kb_dir, kb_db)
+
     if registry.get("load_skill") is None:
         registry.register(
             LoadSkillTool(
@@ -167,6 +191,14 @@ def create_app(
     if registry.get("save_memory") is None:
         registry.register(
             SaveMemoryTool(memory_store, work_dir=project_root)
+        )
+    if registry.get("search_knowledge") is None:
+        registry.register(
+            SearchKnowledgeTool(knowledge_service, work_dir=project_root)
+        )
+    if registry.get("reindex_knowledge") is None:
+        registry.register(
+            ReindexKnowledgeTool(knowledge_service, work_dir=project_root)
         )
 
     session_manager = SessionManager(
@@ -189,6 +221,7 @@ def create_app(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await active
         await app.state.client.aclose()
+        app.state.knowledge_service.close()
 
     app = FastAPI(title="会成长的个人助手", lifespan=lifespan)
     app.state.config = config
@@ -201,6 +234,7 @@ def create_app(
     app.state.permission_checker = permission_checker
     app.state.memory_store = memory_store
     app.state.skill_loader = skill_loader
+    app.state.knowledge_service = knowledge_service
     app.state.active_skills = active_skills
     app.state.instructions = instructions
     app.state.pending_approvals: dict[str, PendingApproval] = {}
@@ -279,6 +313,70 @@ def create_app(
             ],
             "active": list(app.state.active_skills.keys()),
         }
+
+    @app.get("/api/knowledge")
+    async def list_knowledge() -> dict:
+        service: KnowledgeBaseService = app.state.knowledge_service
+        docs = await asyncio.to_thread(service.list_documents, auto_sync=True)
+        stats = await asyncio.to_thread(service.get_stats, auto_sync=False)
+        return {
+            "documents": [doc.to_dict() for doc in docs],
+            "total_docs": stats["total_docs"],
+            "total_chunks": stats["total_chunks"],
+            "index_path": stats["index_path"],
+            "index_exists": stats["index_exists"],
+        }
+
+    @app.get("/api/knowledge/search")
+    async def search_knowledge_api(
+        q: str = Query(default=""),
+        top_k: int = Query(default=5, ge=1, le=20),
+        tag: str | None = Query(default=None),
+        prefix: str | None = Query(default=None),
+    ) -> dict:
+        service: KnowledgeBaseService = app.state.knowledge_service
+        tags = [tag] if tag and tag.strip() else None
+        hits = await asyncio.to_thread(
+            service.search,
+            q,
+            top_k=top_k,
+            tags=tags,
+            path_prefix=prefix,
+            auto_sync=True,
+        )
+        return {
+            "query": q,
+            "hits": [hit.to_dict() for hit in hits],
+        }
+
+    @app.get("/api/knowledge/doc")
+    async def get_knowledge_doc(
+        path: str = Query(..., min_length=1),
+        start_line: int | None = Query(default=None, ge=1),
+        end_line: int | None = Query(default=None, ge=1),
+    ) -> dict:
+        service: KnowledgeBaseService = app.state.knowledge_service
+        try:
+            view = await asyncio.to_thread(
+                service.get_document,
+                path,
+                start_line=start_line,
+                end_line=end_line,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return view.to_dict()
+
+    @app.post("/api/knowledge/reindex")
+    async def reindex_knowledge_api(
+        payload: KnowledgeReindexRequest | None = None,
+    ) -> dict:
+        service: KnowledgeBaseService = app.state.knowledge_service
+        force = payload.force if payload is not None else False
+        stats = await asyncio.to_thread(service.sync, force=force)
+        return {"stats": stats.to_dict()}
 
     @app.get("/api/state")
     async def state() -> dict:
