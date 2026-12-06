@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from assistant.core.client import LLMClient
@@ -38,8 +39,19 @@ from assistant.core.events import (
     ToolCallDelta,
     ToolCallStart,
 )
+from assistant.core.memory.store import MemoryStore
 from assistant.core.permissions.checker import PermissionChecker
 from assistant.core.permissions.modes import PermissionMode
+from assistant.core.prompts import (
+    PLAN_MODE_FULL_REMINDER,
+    EnvironmentInfo,
+    build_plan_mode_reminder,
+    build_runtime_context,
+    build_system_prompt,
+    detect_environment,
+    wrap_system_reminder,
+)
+from assistant.core.skills.loader import SkillLoader
 from assistant.core.tools.base import ToolResult
 from assistant.core.tools.registry import ToolRegistry
 
@@ -71,6 +83,8 @@ class LLMResponse:
     tool_calls: list[ToolCallComplete] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     finish_reason: str = "stop"
 
 
@@ -107,6 +121,8 @@ class StreamCollector:
             elif isinstance(event, StreamEnd):
                 self.response.input_tokens += event.input_tokens
                 self.response.output_tokens += event.output_tokens
+                self.response.cache_read_tokens += event.cache_read_tokens
+                self.response.cache_creation_tokens += event.cache_creation_tokens
                 self.response.finish_reason = event.finish_reason
 
 
@@ -173,6 +189,12 @@ class Agent:
         max_iterations: int | None = None,
         on_message: Callable[[Message], None] | None = None,
         permission_checker: PermissionChecker | None = None,
+        work_dir: str | Path | None = None,
+        instructions: str = "",
+        memory_store: MemoryStore | None = None,
+        skill_loader: SkillLoader | None = None,
+        active_skills: dict[str, str] | None = None,
+        use_structured_prompt: bool = False,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -181,10 +203,135 @@ class Agent:
         self.max_iterations = max_iterations
         self.on_message = on_message
         self.permission_checker = permission_checker
+        self.work_dir = Path(work_dir).resolve() if work_dir is not None else None
+        self.instructions = instructions
+        self.memory_store = memory_store
+        self.skill_loader = skill_loader
+        self.active_skills = active_skills if active_skills is not None else {}
+        self.use_structured_prompt = use_structured_prompt
 
     def _notify(self, message: Message) -> None:
         if self.on_message is not None:
             self.on_message(message)
+
+    def _effective_work_dir(self) -> Path:
+        if self.work_dir is not None:
+            return self.work_dir
+        tools = self.registry.list_tools()
+        if tools:
+            return tools[0].work_dir
+        return Path.cwd().resolve()
+
+    def _current_memory_prompt(self) -> str:
+        if self.memory_store is None:
+            return ""
+        return self.memory_store.build_memory_prompt()
+
+    def _build_stable_reminder(
+        self,
+        env: EnvironmentInfo,
+        mode: AgentMode,
+    ) -> tuple[str, str]:
+        """构建运行期间保持不变的缓存前缀上下文。"""
+        memory_prompt = self._current_memory_prompt()
+        catalog = (
+            self.skill_loader.get_catalog()
+            if self.skill_loader is not None
+            else []
+        )
+        stable = build_runtime_context(
+            env,
+            instructions=self.instructions,
+            memory_prompt=memory_prompt,
+            skill_catalog=catalog,
+        )
+        if mode == "plan":
+            stable = (
+                f"{stable}\n\n"
+                f"{wrap_system_reminder(PLAN_MODE_FULL_REMINDER)}"
+            )
+        return stable, memory_prompt
+
+    def _build_dynamic_reminder(
+        self,
+        turn: int,
+        mode: AgentMode,
+        initial_memory_prompt: str,
+    ) -> str:
+        parts: list[str] = []
+        if mode == "plan" and turn > 1:
+            parts.append(build_plan_mode_reminder(turn))
+
+        if self.active_skills:
+            lines = ["## Active Skills"]
+            for name, sop in self.active_skills.items():
+                lines.append(f"### {name}\n{sop.strip()}")
+            parts.append("\n\n".join(lines))
+
+        current_memory = self._current_memory_prompt()
+        if current_memory and current_memory != initial_memory_prompt:
+            parts.append(f"## Updated Auto Memory\n{current_memory}")
+
+        if not parts:
+            return ""
+        return wrap_system_reminder("\n\n".join(parts))
+
+    def _inject_reminder(
+        self,
+        messages: list[dict[str, Any]],
+        reminder: str,
+    ) -> list[dict[str, Any]]:
+        """把稳定上下文注入首条 user 消息，不写入持久化历史。"""
+        if not reminder:
+            return messages
+        if not messages:
+            return [{"role": "user", "content": reminder}]
+
+        first = messages[0]
+        if first.get("role") != "user":
+            return [{"role": "user", "content": reminder}, *messages]
+
+        content = first.get("content")
+        merged = dict(first)
+        if isinstance(content, str):
+            merged["content"] = (
+                f"{reminder}\n\n{content}" if content else reminder
+            )
+        elif isinstance(content, list):
+            merged["content"] = [
+                {"type": "text", "text": reminder},
+                *content,
+            ]
+        else:
+            merged["content"] = reminder
+        return [merged, *messages[1:]]
+
+    def _inject_tail_reminder(
+        self,
+        messages: list[dict[str, Any]],
+        reminder: str,
+    ) -> list[dict[str, Any]]:
+        """把每轮变化内容附加在最后一条消息末尾，不新增连续 user 消息。"""
+        if not reminder:
+            return messages
+
+        if messages and messages[-1].get("role") in ("user", "tool"):
+            merged = dict(messages[-1])
+            content = merged.get("content")
+            if isinstance(content, str):
+                merged["content"] = (
+                    f"{content}\n\n{reminder}" if content else reminder
+                )
+            elif isinstance(content, list):
+                merged["content"] = [
+                    *content,
+                    {"type": "text", "text": reminder},
+                ]
+            else:
+                merged["content"] = reminder
+            return [*messages[:-1], merged]
+
+        return [*messages, {"role": "user", "content": reminder}]
 
     def _active_schemas(self, mode: AgentMode) -> list[dict[str, Any]]:
         schemas = self.registry.get_schemas(self.protocol)
@@ -361,18 +508,32 @@ class Agent:
             or self.max_iterations
             or EFFORT_MAX_ITERATIONS[effort]
         )
-        effective_prompt = system_prompt
-        if effective_mode == "plan":
-            effective_prompt = (
-                f"{system_prompt}\n\n{PLAN_MODE_PROMPT}"
-                if system_prompt
-                else PLAN_MODE_PROMPT
-            )
+        if self.use_structured_prompt:
+            effective_prompt = build_system_prompt(custom_prompt=system_prompt)
+        else:
+            effective_prompt = system_prompt
+            if effective_mode == "plan":
+                effective_prompt = (
+                    f"{system_prompt}\n\n{PLAN_MODE_PROMPT}"
+                    if system_prompt
+                    else PLAN_MODE_PROMPT
+                )
         active_schemas = self._active_schemas(effective_mode)
+
+        stable_reminder = ""
+        initial_memory_prompt = ""
+        if self.use_structured_prompt:
+            env = detect_environment(self._effective_work_dir())
+            stable_reminder, initial_memory_prompt = self._build_stable_reminder(
+                env,
+                effective_mode,
+            )
 
         turn = 0
         total_in = 0
         total_out = 0
+        total_cache_read = 0
+        total_cache_creation = 0
         consecutive_error_turns = 0
         tool_rounds = 0
 
@@ -382,6 +543,8 @@ class Agent:
                     total_turns=turn,
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
+                    total_cache_read_tokens=total_cache_read,
+                    total_cache_creation_tokens=total_cache_creation,
                     stop_reason="cancelled",
                 )
                 return
@@ -394,14 +557,31 @@ class Agent:
                     total_turns=turn,
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
+                    total_cache_read_tokens=total_cache_read,
+                    total_cache_creation_tokens=total_cache_creation,
                     stop_reason="max_iterations",
                 )
                 return
 
             turn += 1
             collector = StreamCollector()
+            api_messages = conversation.to_api_messages(self.protocol)
+            if self.use_structured_prompt:
+                api_messages = self._inject_reminder(
+                    api_messages,
+                    stable_reminder,
+                )
+                dynamic_reminder = self._build_dynamic_reminder(
+                    turn,
+                    effective_mode,
+                    initial_memory_prompt,
+                )
+                api_messages = self._inject_tail_reminder(
+                    api_messages,
+                    dynamic_reminder,
+                )
             stream = self.client.stream_chat(
-                conversation.to_api_messages(self.protocol),
+                api_messages,
                 system_prompt=effective_prompt,
                 tools=active_schemas,
             )
@@ -423,6 +603,8 @@ class Agent:
                     total_turns=turn,
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
+                    total_cache_read_tokens=total_cache_read,
+                    total_cache_creation_tokens=total_cache_creation,
                     stop_reason="error",
                 )
                 return
@@ -433,6 +615,8 @@ class Agent:
                     total_turns=turn,
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
+                    total_cache_read_tokens=total_cache_read,
+                    total_cache_creation_tokens=total_cache_creation,
                     stop_reason="cancelled",
                 )
                 return
@@ -440,10 +624,14 @@ class Agent:
             response = collector.response
             total_in += response.input_tokens
             total_out += response.output_tokens
+            total_cache_read += response.cache_read_tokens
+            total_cache_creation += response.cache_creation_tokens
             yield AgentTurnComplete(
                 turn=turn,
                 input_tokens=response.input_tokens,
                 output_tokens=response.output_tokens,
+                cache_read_tokens=response.cache_read_tokens,
+                cache_creation_tokens=response.cache_creation_tokens,
             )
 
             if not response.tool_calls:
@@ -459,6 +647,8 @@ class Agent:
                     total_turns=turn,
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
+                    total_cache_read_tokens=total_cache_read,
+                    total_cache_creation_tokens=total_cache_creation,
                     stop_reason="completed",
                 )
                 return
@@ -600,6 +790,8 @@ class Agent:
                     total_turns=turn,
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
+                    total_cache_read_tokens=total_cache_read,
+                    total_cache_creation_tokens=total_cache_creation,
                     stop_reason="cancelled",
                 )
                 return
@@ -620,6 +812,8 @@ class Agent:
                     total_turns=turn,
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
+                    total_cache_read_tokens=total_cache_read,
+                    total_cache_creation_tokens=total_cache_creation,
                     stop_reason="consecutive_tool_errors",
                 )
                 return

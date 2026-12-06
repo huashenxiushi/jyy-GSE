@@ -38,6 +38,12 @@ from assistant.core.events import (
 )
 from assistant.core.permissions.checker import create_default_checker
 from assistant.core.permissions.modes import PermissionMode
+from assistant.core.prompts import (
+    PLAN_MODE_CONCISE_REMINDER,
+    PLAN_MODE_FULL_REMINDER,
+)
+from assistant.core.memory.store import MemoryStore
+from assistant.core.skills.loader import SkillLoader
 from assistant.core.tools.base import Tool, ToolResult
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 
@@ -696,3 +702,154 @@ async def test_hitl_allow_session_skips_second_request(tmp_path):
     assert checker.session_allows == [
         {"tool_name": "write_file", "pattern": "same.txt"}
     ]
+
+
+async def test_structured_prompt_injects_reminder_without_polluting_history(tmp_path):
+    registry = create_default_registry(tmp_path)
+    memory_store = MemoryStore(
+        tmp_path,
+        user_memory_dir=tmp_path / "user-memory",
+        project_memory_dir=tmp_path / "project-memory",
+    )
+    memory_store.save(
+        name="prefer-concise",
+        memory_type="user",
+        description="用户偏好简洁回复",
+        content="保持简洁。",
+    )
+    skill_loader = SkillLoader(
+        tmp_path,
+        user_skills_dir=tmp_path / "user-skills",
+        project_skills_dir=tmp_path / "project-skills",
+    )
+    responses = [
+        [
+            TextDelta(text="好的"),
+            StreamEnd(
+                input_tokens=5,
+                output_tokens=2,
+                cache_read_tokens=3,
+                cache_creation_tokens=1,
+            ),
+        ]
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation("你好")
+    agent = Agent(
+        client,
+        registry,
+        "openai",
+        work_dir=tmp_path,
+        instructions="CUSTOM_INSTRUCTIONS",
+        memory_store=memory_store,
+        skill_loader=skill_loader,
+        use_structured_prompt=True,
+    )
+
+    events = await collect_events(agent, conversation)
+
+    stable_prompt = client.system_prompts[0]
+    assert "会成长的个人助手" in stable_prompt
+    assert "CUSTOM_INSTRUCTIONS" not in stable_prompt
+
+    first_message = client.calls[0][0]
+    assert first_message["role"] == "user"
+    dynamic = first_message["content"]
+    assert "<system-reminder>" in dynamic
+    assert "CUSTOM_INSTRUCTIONS" in dynamic
+    assert "prefer-concise" in dynamic
+    assert "summarize-learnings" in dynamic
+
+    assert all(
+        "<system-reminder>" not in message.content
+        for message in conversation.get_messages()
+    )
+
+    turn = next(event for event in events if isinstance(event, AgentTurnComplete))
+    assert (turn.cache_read_tokens, turn.cache_creation_tokens) == (3, 1)
+    final = events[-1]
+    assert isinstance(final, AgentLoopComplete)
+    assert (
+        final.total_cache_read_tokens,
+        final.total_cache_creation_tokens,
+    ) == (3, 1)
+
+
+async def test_structured_plan_mode_uses_dynamic_plan_reminder(tmp_path):
+    registry = create_default_registry(tmp_path)
+    responses = [[TextDelta(text="这是计划"), StreamEnd()]]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation("规划一下")
+    agent = Agent(
+        client,
+        registry,
+        "openai",
+        mode="plan",
+        work_dir=tmp_path,
+        use_structured_prompt=True,
+    )
+
+    await collect_events(agent, conversation)
+
+    assert PLAN_MODE_PROMPT not in client.system_prompts[0]
+    messages = client.calls[0]
+    assert PLAN_MODE_FULL_REMINDER in messages[0]["content"]
+    assert "<system-reminder>" in messages[0]["content"]
+    assert sum(1 for message in messages if message["role"] == "user") == 1
+    assert messages[-1]["role"] == "user"
+
+
+async def test_plan_mode_keeps_message_zero_stable_across_turns(tmp_path):
+    (tmp_path / "note.txt").write_text("hello", encoding="utf-8")
+    registry = create_default_registry(tmp_path)
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "read_file",
+                {"file_path": "note.txt"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [
+            ToolCallComplete(
+                "call_2",
+                "read_file",
+                {"file_path": "note.txt"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="计划完成"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation("多轮规划")
+    agent = Agent(
+        client,
+        registry,
+        "openai",
+        mode="plan",
+        work_dir=tmp_path,
+        use_structured_prompt=True,
+    )
+
+    events = await collect_events(agent, conversation)
+
+    assert isinstance(events[-1], AgentLoopComplete)
+    assert len(client.calls) == 3
+    first_messages = [call[0] for call in client.calls]
+    assert first_messages[0] == first_messages[1] == first_messages[2]
+    assert all(
+        PLAN_MODE_FULL_REMINDER in call[0]["content"]
+        for call in client.calls
+    )
+    assert all(
+        sum(1 for message in call if message["role"] == "user") == 1
+        for call in client.calls
+    )
+
+    assert client.calls[0][-1]["role"] == "user"
+    for call in client.calls[1:]:
+        last = call[-1]
+        assert last["role"] == "tool"
+        assert PLAN_MODE_CONCISE_REMINDER in last["content"]
+        assert "<system-reminder>" in last["content"]

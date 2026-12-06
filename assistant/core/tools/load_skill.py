@@ -1,0 +1,62 @@
+"""load_skill 内置工具：按需热加载 Skill 完整 SOP。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import cast
+
+from pydantic import BaseModel
+
+from assistant.core.skills.loader import SkillLoader
+from assistant.core.skills.parser import substitute_arguments
+from assistant.core.tools.base import Tool, ToolResult
+
+
+class LoadSkillParams(BaseModel):
+    name: str
+    arguments: str = ""
+
+
+class LoadSkillTool(Tool):
+    name = "load_skill"
+    description = (
+        "Load the full SOP of an available skill by name. "
+        "Use the optional arguments string to fill $ARGUMENTS or append a user request."
+    )
+    params_model = LoadSkillParams
+    category = "read"
+    is_concurrency_safe = False
+
+    def __init__(
+        self,
+        skill_loader: SkillLoader,
+        on_activate: Callable[[str, str], None] | None = None,
+        work_dir=None,
+    ) -> None:
+        super().__init__(work_dir)
+        self.skill_loader = skill_loader
+        self.on_activate = on_activate
+
+    async def execute(self, params: BaseModel) -> ToolResult:
+        params = cast(LoadSkillParams, params)
+        skill = self.skill_loader.get(params.name)
+        if skill is None:
+            available = ", ".join(
+                name for name, _description in self.skill_loader.get_catalog()
+            )
+            return ToolResult(
+                output=(
+                    f"Error: skill '{params.name}' not found. "
+                    f"Available skills: {available or '(none)'}"
+                ),
+                is_error=True,
+            )
+
+        rendered = substitute_arguments(skill.prompt_body, params.arguments)
+        if self.on_activate is not None:
+            self.on_activate(skill.name, rendered)
+
+        output = rendered
+        if skill.is_directory and skill.source_path is not None:
+            output += f"\n\n[Skill directory: {skill.source_path.parent}]"
+        return ToolResult(output=output)

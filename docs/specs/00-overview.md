@@ -65,9 +65,9 @@ GSE/
 │   │   ├── tools/                   # [Step 2] 统一 Tool 接口与 6 大核心工具
 │   │   ├── agent.py                 # [Step 3] 异步 ReAct Agent Loop
 │   │   ├── permissions/             # [Step 4] 五层防御权限与沙箱
-│   │   ├── prompts.py               # [Step 5] 结构化系统提示词与缓存通道
-│   │   ├── memory/                  # [Step 3/5] JSONL 会话存档、分级指令、自动笔记
-│   │   ├── skills/                  # [Step 5/9] Skill 能力包两阶段加载
+│   │   ├── prompts.py               # [Step 5A] 结构化系统提示词与缓存通道
+│   │   ├── memory/                  # [Step 5A] 分级指令 @include、四类自动记忆与索引
+│   │   ├── skills/                  # [Step 5A/9] Skill 能力包两阶段加载
 │   │   ├── context/                 # [Step 8] 两层上下文压缩与熔断
 │   │   ├── hooks/                   # [Step 9] Hook 生命周期自动化
 │   │   └── mcp/                     # [Step 10] MCP 客户端与工具延迟加载
@@ -75,7 +75,7 @@ GSE/
 │   │   └── app.py
 │   ├── web/                         # [Step 1+] 移动端优先单页 Web UI
 │   │   └── index.html
-│   ├── integrations/                # [Step 5-7] Lab 1 业务（知识库/smail/ehall）
+│   ├── integrations/                # [Step 5B-7] Lab 1 业务（知识库/smail/ehall）
 │   ├── research/                    # [Phase 2] Lab 2 Deeper Research & Multi-Agent
 │   └── eval/                        # [Phase 3] Lab 3 蒸馏你自己 & 自动化评测
 └── tests/                           # 对应各模块的 pytest 单元测试
@@ -90,7 +90,8 @@ GSE/
 - **Step 2**：统一 `Tool` 接口 + `ToolRegistry` + 6 个基础工具 + 流式工具调用解析
 - **Step 3**：异步 `Agent Loop` + 事件流 + 后台任务执行 + JSONL 持久化与断线恢复
 - **Step 4**：五层防御权限系统 + 手机端可编辑业务审批卡片
-- **Step 5**：结构化系统提示词 + 个人 Markdown 知识库检索溯源 + 自动记忆/分级指令 + Skill 沉淀
+- **Step 5A**：结构化 7 模块系统提示词与缓存通道 + 三层项目指令（安全 `@include`）+ 四类自动记忆与索引注入 + 两阶段轻量 Skill 能力包（`step05a-context-memory-skill.md`）
+- **Step 5B**：Lab 1 个人 Markdown 知识库（`knowledge/` 目录 + SQLite FTS5 增量索引 + 原文路径与行号精准溯源工具 + Web 查看与刷新）
 - **Step 6**：`smail` 持续联动（IMAP/SMTP + `Message-ID` 幂等去重 + 后台轮询 + 手机草稿审批）
 - **Step 7**：`ehall` 事务（Playwright 保守填报与登录态接管）+ 跨工具端到端闭环
 - **Step 8**：两层上下文压缩（大结果落盘 + 结构化摘要 + 失败熔断）与信息保留测试

@@ -82,6 +82,7 @@ class OpenAIClient(LLMClient):
 
         input_tokens = 0
         output_tokens = 0
+        cache_read_tokens = 0
         finish_reason = "stop"
         reasoning_accum = ""
         thinking_complete_emitted = False
@@ -92,6 +93,12 @@ class OpenAIClient(LLMClient):
             if usage is not None:
                 input_tokens = getattr(usage, "prompt_tokens", 0) or 0
                 output_tokens = getattr(usage, "completion_tokens", 0) or 0
+                details = getattr(usage, "prompt_tokens_details", None)
+                cache_read_tokens = (
+                    getattr(details, "cached_tokens", 0) or 0
+                    if details is not None
+                    else 0
+                )
 
             choices = getattr(chunk, "choices", None) or []
             if not choices:
@@ -173,6 +180,8 @@ class OpenAIClient(LLMClient):
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             finish_reason=finish_reason,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=0,
         )
 
     async def aclose(self) -> None:
@@ -201,12 +210,23 @@ class AnthropicClient(LLMClient):
             "max_tokens": 4096,
         }
         if system_prompt:
-            kwargs["system"] = system_prompt
+            kwargs["system"] = [
+                {
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
         if self.provider.thinking:
             kwargs["max_tokens"] = 8192
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": 4096}
         if tools:
-            kwargs["tools"] = tools
+            cached_tools = [dict(tool) for tool in tools]
+            cached_tools[-1] = {
+                **cached_tools[-1],
+                "cache_control": {"type": "ephemeral"},
+            }
+            kwargs["tools"] = cached_tools
 
         thinking_accum = ""
         thinking_signature = ""
@@ -295,6 +315,16 @@ class AnthropicClient(LLMClient):
             input_tokens=getattr(usage, "input_tokens", 0) or 0,
             output_tokens=getattr(usage, "output_tokens", 0) or 0,
             finish_reason=getattr(final, "stop_reason", None) or "stop",
+            cache_read_tokens=(
+                getattr(usage, "cache_read_input_tokens", 0) or 0
+                if usage is not None
+                else 0
+            ),
+            cache_creation_tokens=(
+                getattr(usage, "cache_creation_input_tokens", 0) or 0
+                if usage is not None
+                else 0
+            ),
         )
 
     async def aclose(self) -> None:

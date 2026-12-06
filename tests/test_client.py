@@ -72,8 +72,16 @@ def make_openai_chunk(content=None, reasoning=None, finish_reason=None, usage=No
     return SimpleNamespace(choices=[choice], usage=usage)
 
 
-def make_usage_chunk(prompt_tokens: int, completion_tokens: int):
-    usage = SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+def make_usage_chunk(
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int = 0,
+):
+    usage = SimpleNamespace(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=cached_tokens),
+    )
     return SimpleNamespace(choices=[], usage=usage)
 
 
@@ -155,9 +163,20 @@ def make_anthropic_block_stop(index: int = 0):
     return SimpleNamespace(type="content_block_stop", index=index)
 
 
-def make_anthropic_final(input_tokens=7, output_tokens=9, stop_reason="end_turn"):
+def make_anthropic_final(
+    input_tokens=7,
+    output_tokens=9,
+    stop_reason="end_turn",
+    cache_read=0,
+    cache_creation=0,
+):
     return SimpleNamespace(
-        usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
+        usage=SimpleNamespace(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_input_tokens=cache_read,
+            cache_creation_input_tokens=cache_creation,
+        ),
         stop_reason=stop_reason,
     )
 
@@ -318,7 +337,13 @@ async def test_anthropic_client_streams_thinking_text_and_usage():
     assert streamed[3] == StreamEnd(input_tokens=7, output_tokens=9, finish_reason="end_turn")
 
     kwargs = fake_client.messages.last_kwargs
-    assert kwargs["system"] == "你是助手"
+    assert kwargs["system"] == [
+        {
+            "type": "text",
+            "text": "你是助手",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
     assert kwargs["messages"] == [{"role": "user", "content": "hi"}]
     assert kwargs["max_tokens"] == 4096
     assert "thinking" not in kwargs
@@ -380,8 +405,68 @@ async def test_anthropic_client_parses_thinking_signature_and_tool_use():
         ),
         StreamEnd(input_tokens=7, output_tokens=9, finish_reason="tool_use"),
     ]
-    assert fake_client.messages.last_kwargs["tools"] == tools
+    assert fake_client.messages.last_kwargs["tools"] == [
+        {
+            "name": "read_file",
+            "description": "read",
+            "input_schema": {},
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+    assert tools == [{"name": "read_file", "description": "read", "input_schema": {}}]
 
+
+
+async def test_openai_client_parses_cached_tokens():
+    chunks = [
+        make_openai_chunk(content="ok", finish_reason="stop"),
+        make_usage_chunk(prompt_tokens=10, completion_tokens=2, cached_tokens=6),
+    ]
+    client = OpenAIClient(make_provider(), client=FakeOpenAIClient(chunks))
+
+    events = [
+        event
+        async for event in client.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+
+    end = events[-1]
+    assert isinstance(end, StreamEnd)
+    assert end.cache_read_tokens == 6
+    assert end.cache_creation_tokens == 0
+
+
+async def test_openai_client_tolerates_missing_usage_details():
+    usage = SimpleNamespace(prompt_tokens=4, completion_tokens=1)
+    chunk = SimpleNamespace(
+        choices=[SimpleNamespace(delta=SimpleNamespace(content="ok"), finish_reason="stop")],
+        usage=usage,
+    )
+    client = OpenAIClient(make_provider(), client=FakeOpenAIClient([chunk]))
+
+    events = [
+        event
+        async for event in client.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+
+    assert events[-1].cache_read_tokens == 0
+
+
+async def test_anthropic_client_parses_cache_tokens():
+    events = [make_anthropic_event("text_delta", text="hi")]
+    fake_client = FakeAnthropicClient(
+        events,
+        make_anthropic_final(cache_read=5, cache_creation=3),
+    )
+    client = AnthropicClient(make_provider("anthropic"), client=fake_client)
+
+    streamed = [
+        event async for event in client.stream_chat([{"role": "user", "content": "hi"}])
+    ]
+
+    end = streamed[-1]
+    assert isinstance(end, StreamEnd)
+    assert end.cache_read_tokens == 5
+    assert end.cache_creation_tokens == 3
 
 
 def test_create_client_returns_matching_implementation():

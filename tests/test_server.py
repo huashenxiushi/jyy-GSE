@@ -21,7 +21,6 @@ from assistant.core.events import (
     ToolCallDelta,
     ToolCallStart,
 )
-from assistant.core.permissions.checker import create_default_checker
 from assistant.core.tools.registry import create_default_registry
 from assistant.server.app import create_app
 
@@ -132,10 +131,7 @@ def build_client(tmp_path):
             client_factory=factory,
             tool_registry=create_default_registry(tmp_path),
             sessions_dir=tmp_path / "sessions",
-            permission_checker=create_default_checker(
-                tmp_path,
-                user_rules_path=tmp_path / "user-permissions.yaml",
-            ),
+            user_data_dir=tmp_path / "user",
         )
         return app, created
 
@@ -145,7 +141,12 @@ def build_client(tmp_path):
 def done_payload(input_tokens: int, output_tokens: int, total_turns: int) -> dict:
     return {
         "type": "done",
-        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        },
         "cancelled": False,
         "stop_reason": "completed",
         "total_turns": total_turns,
@@ -185,7 +186,12 @@ def test_index_health_providers_and_state(build_client):
         assert state["running"] is False
         assert state["messages"] == []
         assert state["active_events"] == []
-        assert state["usage"] == {"input_tokens": 0, "output_tokens": 0}
+        assert state["usage"] == {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        }
         assert state["session_id"]
 
 
@@ -220,7 +226,12 @@ def test_ws_chat_streams_and_persists_history(build_client):
             assert websocket.receive_json() == {
                 "type": "turn_complete",
                 "turn": 1,
-                "usage": {"input_tokens": 3, "output_tokens": 5},
+                "usage": {
+                    "input_tokens": 3,
+                    "output_tokens": 5,
+                    "cache_read_tokens": 0,
+                    "cache_creation_tokens": 0,
+                },
             }
             done = websocket.receive_json()
 
@@ -269,7 +280,12 @@ def test_ws_cancel_interrupts_slow_stream(build_client):
 
             assert message["cancelled"] is True
             assert message["stop_reason"] == "cancelled"
-            assert message["usage"] == {"input_tokens": 0, "output_tokens": 0}
+            assert message["usage"] == {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_creation_tokens": 0,
+            }
 
 
 def test_ws_error_rolls_back_user_message(build_client):
@@ -320,12 +336,21 @@ def test_ws_rejects_invalid_json_and_unknown_type(build_client):
             assert websocket.receive_json() == {"type": "pong"}
 
 
-def test_tools_endpoint_lists_six_builtin_tools(build_client):
+def test_tools_endpoint_lists_builtin_tools(build_client):
     app, _ = build_client()
     with TestClient(app) as client:
         data = client.get("/api/tools").json()
         names = {tool["name"] for tool in data["tools"]}
-        assert names == {"read_file", "write_file", "edit_file", "run_shell", "glob", "grep"}
+        assert names == {
+            "read_file",
+            "write_file",
+            "edit_file",
+            "run_shell",
+            "glob",
+            "grep",
+            "load_skill",
+            "save_memory",
+        }
 
         read_tool = next(tool for tool in data["tools"] if tool["name"] == "read_file")
         assert read_tool["category"] == "read"
@@ -379,7 +404,12 @@ def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
         assert events[1] == {
             "type": "turn_complete",
             "turn": 1,
-            "usage": {"input_tokens": 10, "output_tokens": 4},
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "cache_read_tokens": 0,
+                "cache_creation_tokens": 0,
+            },
         }
         assert events[2]["arguments"] == {"file_path": "note.txt"}
         assert events[3]["is_error"] is False
@@ -411,9 +441,9 @@ def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
 
         fake = clients[0]
         assert fake.tools_passed[0] is not None
-        assert len(fake.tools_passed[0]) == 6
+        assert len(fake.tools_passed[0]) == 8
         assert fake.tools_passed[1] is not None
-        assert len(fake.tools_passed[1]) == 6
+        assert len(fake.tools_passed[1]) == 8
         second_round_messages = fake.calls[1]
         assert any(
             message.get("role") == "tool"
@@ -497,7 +527,7 @@ def test_ws_multi_turn_react_chain(build_client, tmp_path):
 
         fake = clients[0]
         assert len(fake.calls) == 3
-        assert all(tools is not None and len(tools) == 6 for tools in fake.tools_passed)
+        assert all(tools is not None and len(tools) == 8 for tools in fake.tools_passed)
 
 
 def test_state_active_events_clear_after_committed_turn(build_client, tmp_path):
@@ -607,7 +637,7 @@ def test_mode_switch_plan_limits_tools(build_client):
         names = {
             schema["function"]["name"] for schema in clients[0].tools_passed[0]
         }
-        assert names == {"read_file", "glob", "grep"}
+        assert names == {"read_file", "glob", "grep", "load_skill"}
 
         assert client.post("/api/mode", json={"mode": "default"}).json() == {
             "mode": "default"
@@ -914,3 +944,96 @@ def test_permissions_rules_endpoint_and_four_modes(build_client):
 
         assert client.post("/api/mode", json={"mode": "strict"}).status_code == 422
         assert client.post("/api/mode", json={"mode": "invalid"}).status_code == 422
+
+
+def test_memory_and_skills_endpoints_are_isolated(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        memory = client.get("/api/memory").json()
+        assert memory["entries"] == []
+        assert "尚无持久化记忆" in memory["prompt_preview"]
+
+        skills = client.get("/api/skills").json()
+        names = {skill["name"] for skill in skills["skills"]}
+        assert "summarize-learnings" in names
+        assert all(skill["source"] == "builtin" for skill in skills["skills"])
+        assert skills["active"] == []
+
+
+def test_load_skill_end_to_end_and_session_clear(build_client, tmp_path):
+    skill_dir = tmp_path / "user" / "skills"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "demo-skill.md").write_text(
+        "---\n"
+        "name: demo-skill\n"
+        "description: 演示技能\n"
+        "---\n\n"
+        "SOP_CONTENT: 执行 $ARGUMENTS\n",
+        encoding="utf-8",
+    )
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "load_skill",
+                {"name": "demo-skill", "arguments": "测试任务"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="技能已加载"), StreamEnd()],
+    ]
+    app, _ = build_client(responses=responses)
+
+    with TestClient(app) as client:
+        skills = client.get("/api/skills").json()
+        assert any(skill["name"] == "demo-skill" for skill in skills["skills"])
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "加载技能"})
+            events = receive_until_done(websocket)
+
+        tool_result = next(
+            event for event in events if event["type"] == "tool_result"
+        )
+        assert "SOP_CONTENT: 执行 测试任务" in tool_result["output"]
+        assert client.get("/api/skills").json()["active"] == ["demo-skill"]
+
+        assert client.post("/api/sessions").status_code == 200
+        assert client.get("/api/skills").json()["active"] == []
+
+
+def test_save_memory_end_to_end_and_memory_endpoint(build_client, tmp_path):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "save_memory",
+                {
+                    "name": "my-pref",
+                    "memory_type": "user",
+                    "description": "用户偏好简洁",
+                    "content": "回复保持简洁。",
+                },
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已记住"), StreamEnd()],
+    ]
+    app, _ = build_client(responses=responses)
+
+    with TestClient(app) as client:
+        assert client.post("/api/mode", json={"mode": "bypass"}).status_code == 200
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "记住我的偏好"})
+            events = receive_until_done(websocket)
+
+        tool_result = next(
+            event for event in events if event["type"] == "tool_result"
+        )
+        assert tool_result["is_error"] is False
+        assert (tmp_path / "user" / "memory" / "my-pref.md").is_file()
+
+        memory = client.get("/api/memory").json()
+        assert [entry["name"] for entry in memory["entries"]] == ["my-pref"]
+        assert memory["entries"][0]["scope"] == "user"
+        assert "my-pref" in memory["prompt_preview"]

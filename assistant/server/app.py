@@ -33,13 +33,18 @@ from assistant.core.events import (
     ApprovalAction,
     ApprovalDecision,
 )
+from assistant.core.memory.instructions import load_instructions
+from assistant.core.memory.store import MemoryStore
 from assistant.core.permissions import (
     PermissionChecker,
     PermissionMode,
     create_default_checker,
 )
 from assistant.core.session import DEFAULT_SESSIONS_DIR, SessionManager
+from assistant.core.skills.loader import SkillLoader
+from assistant.core.tools.load_skill import LoadSkillTool
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
+from assistant.core.tools.save_memory import SaveMemoryTool
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 INDEX_FILE = WEB_DIR / "index.html"
@@ -104,6 +109,9 @@ def create_app(
     tool_registry: ToolRegistry | None = None,
     sessions_dir: str | Path | None = None,
     permission_checker: PermissionChecker | None = None,
+    memory_store: MemoryStore | None = None,
+    skill_loader: SkillLoader | None = None,
+    user_data_dir: str | Path | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -114,10 +122,52 @@ def create_app(
     conversation = ConversationManager()
     registry = tool_registry if tool_registry is not None else create_default_registry()
 
+    tools = registry.list_tools()
+    project_root = tools[0].work_dir if tools else Path.cwd().resolve()
+    user_root = (
+        Path(user_data_dir).expanduser().resolve()
+        if user_data_dir is not None
+        else (Path.home() / ".assistant").resolve()
+    )
+
     if permission_checker is None:
-        tools = registry.list_tools()
-        project_root = tools[0].work_dir if tools else Path.cwd()
-        permission_checker = create_default_checker(project_root)
+        permission_checker = create_default_checker(
+            project_root,
+            user_rules_path=(
+                user_root / "permissions.yaml"
+                if user_data_dir is not None
+                else None
+            ),
+        )
+
+    if memory_store is None:
+        memory_store = MemoryStore(
+            project_root,
+            user_memory_dir=user_root / "memory",
+            project_memory_dir=project_root / ".assistant" / "memory",
+        )
+    if skill_loader is None:
+        skill_loader = SkillLoader(
+            project_root,
+            user_skills_dir=user_root / "skills",
+            project_skills_dir=project_root / ".assistant" / "skills",
+        )
+    skill_loader.load_all()
+    instructions = load_instructions(project_root, user_dir=user_root)
+    active_skills: dict[str, str] = {}
+
+    if registry.get("load_skill") is None:
+        registry.register(
+            LoadSkillTool(
+                skill_loader,
+                on_activate=lambda name, sop: active_skills.__setitem__(name, sop),
+                work_dir=project_root,
+            )
+        )
+    if registry.get("save_memory") is None:
+        registry.register(
+            SaveMemoryTool(memory_store, work_dir=project_root)
+        )
 
     session_manager = SessionManager(
         sessions_dir if sessions_dir is not None else DEFAULT_SESSIONS_DIR
@@ -149,6 +199,10 @@ def create_app(
     app.state.client_factory = client_factory
     app.state.tool_registry = registry
     app.state.permission_checker = permission_checker
+    app.state.memory_store = memory_store
+    app.state.skill_loader = skill_loader
+    app.state.active_skills = active_skills
+    app.state.instructions = instructions
     app.state.pending_approvals: dict[str, PendingApproval] = {}
     app.state.resolved_approvals: set[str] = set()
     app.state.session_manager = session_manager
@@ -160,6 +214,8 @@ def create_app(
     app.state.total_usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
     }
 
     @app.get("/")
@@ -189,6 +245,39 @@ def create_app(
                 }
                 for tool in app.state.tool_registry.list_tools()
             ]
+        }
+
+    @app.get("/api/memory")
+    async def memory_entries() -> dict:
+        store: MemoryStore = app.state.memory_store
+        return {
+            "entries": [
+                {
+                    "name": entry.name,
+                    "type": entry.type,
+                    "description": entry.description,
+                    "path": str(entry.path),
+                    "scope": entry.scope,
+                }
+                for entry in store.list_entries()
+            ],
+            "prompt_preview": store.build_memory_prompt(),
+        }
+
+    @app.get("/api/skills")
+    async def skills() -> dict:
+        loader: SkillLoader = app.state.skill_loader
+        return {
+            "skills": [
+                {
+                    "name": skill.name,
+                    "description": skill.description,
+                    "source": skill.source,
+                    "is_directory": skill.is_directory,
+                }
+                for skill in loader.list_skills()
+            ],
+            "active": list(app.state.active_skills.keys()),
         }
 
     @app.get("/api/state")
@@ -248,7 +337,13 @@ def create_app(
         app.state.conversation.clear()
         app.state.current_session.clear()
         app.state.permission_checker.clear_session_allows()
-        app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
+        app.state.active_skills.clear()
+        app.state.total_usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        }
         return {"status": "cleared"}
 
     @app.get("/api/sessions")
@@ -269,7 +364,13 @@ def create_app(
         app.state.current_session = session
         app.state.conversation.clear()
         app.state.permission_checker.clear_session_allows()
-        app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
+        app.state.active_skills.clear()
+        app.state.total_usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        }
         return {"session_id": session.session_id}
 
     @app.post("/api/sessions/{session_id}/load")
@@ -286,7 +387,13 @@ def create_app(
 
         app.state.current_session = session
         app.state.permission_checker.clear_session_allows()
-        app.state.total_usage = {"input_tokens": 0, "output_tokens": 0}
+        app.state.active_skills.clear()
+        app.state.total_usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        }
         return {
             "session_id": session.session_id,
             "messages": app.state.conversation.to_public_history(),
@@ -383,6 +490,12 @@ def create_app(
             mode=app.state.mode,
             on_message=_on_message,
             permission_checker=app.state.permission_checker,
+            work_dir=project_root,
+            instructions=app.state.instructions,
+            memory_store=app.state.memory_store,
+            skill_loader=app.state.skill_loader,
+            active_skills=app.state.active_skills,
+            use_structured_prompt=True,
         )
 
         user_message = conversation_manager.add_user_message(content)
@@ -456,6 +569,8 @@ def create_app(
                             "usage": {
                                 "input_tokens": event.input_tokens,
                                 "output_tokens": event.output_tokens,
+                                "cache_read_tokens": event.cache_read_tokens,
+                                "cache_creation_tokens": event.cache_creation_tokens,
                             },
                         }
                     )
@@ -469,6 +584,12 @@ def create_app(
                     )
                     app.state.total_usage["output_tokens"] += (
                         event.total_output_tokens
+                    )
+                    app.state.total_usage["cache_read_tokens"] += (
+                        event.total_cache_read_tokens
+                    )
+                    app.state.total_usage["cache_creation_tokens"] += (
+                        event.total_cache_creation_tokens
                     )
                     if event.stop_reason in ("error", "cancelled"):
                         # 首轮空回复就失败/取消时，回滚刚写入的孤立 user 消息。

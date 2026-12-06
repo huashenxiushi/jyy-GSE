@@ -63,6 +63,8 @@ class StreamEnd:
     input_tokens: int = 0
     output_tokens: int = 0
     finish_reason: str = "stop"
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
 
 
 StreamEvent = (
@@ -130,6 +132,8 @@ class AgentTurnComplete:
     turn: int
     input_tokens: int
     output_tokens: int
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -146,6 +150,8 @@ class AgentLoopComplete:
         "consecutive_tool_errors",
         "error",
     ]
+    total_cache_read_tokens: int = 0
+    total_cache_creation_tokens: int = 0
 
 
 @dataclass(frozen=True)
