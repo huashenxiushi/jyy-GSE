@@ -18,6 +18,9 @@ config.yaml
 # 本地会话存档
 .assistant/
 
+# 本地个人知识库（含个人资料，不纳入版本管理）
+knowledge/
+
 # 日志与系统文件
 *.log
 .DS_Store
