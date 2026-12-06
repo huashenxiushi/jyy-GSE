@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from assistant.core.client import LLMClient
 from assistant.core.config import AppConfig, ProviderConfig
+from assistant.core.conversation import Message
 from assistant.core.events import (
     StreamEnd,
     StreamEvent,
@@ -103,6 +104,23 @@ def make_config() -> AppConfig:
     )
 
 
+def make_config_with_context_window(context_window: int) -> AppConfig:
+    return AppConfig(
+        providers=[
+            ProviderConfig(
+                name="fake-a",
+                protocol="openai",
+                model="model-a",
+                base_url="https://a.example.com",
+                api_key="key-a",
+                thinking=False,
+                context_window=context_window,
+            )
+        ],
+        default_provider="fake-a",
+    )
+
+
 @pytest.fixture
 def build_client(tmp_path):
     def _build(
@@ -111,6 +129,7 @@ def build_client(tmp_path):
         delay: float = 0.0,
         error: Exception | None = None,
         error_after: int | None = None,
+        config: AppConfig | None = None,
     ):
         created: list[FakeLLMClient] = []
 
@@ -127,7 +146,7 @@ def build_client(tmp_path):
             return client
 
         app = create_app(
-            config=make_config(),
+            config=config or make_config(),
             client_factory=factory,
             tool_registry=create_default_registry(tmp_path),
             sessions_dir=tmp_path / "sessions",
@@ -1159,3 +1178,153 @@ def test_switch_provider_keeps_knowledge_service_alive(build_client, tmp_path):
         searched = client.get("/api/knowledge/search", params={"q": "知识库连接"})
         assert searched.status_code == 200
         assert len(searched.json()["hits"]) == 1
+
+
+def test_state_includes_context_usage(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        state = client.get("/api/state").json()
+        assert state["context_tokens"] == 0
+        assert state["context_window"] == 128_000
+
+
+def test_compact_skipped_for_short_conversation(build_client):
+    app, clients = build_client()
+    with TestClient(app) as client:
+        response = client.post("/api/compact", json={})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "skipped"
+        assert "较短" in data["message"]
+        assert clients[0].calls == []
+
+
+def test_compact_returns_conflict_while_generating(build_client):
+    events = [TextDelta(text=str(index)) for index in range(10)]
+    app, _ = build_client(events=events, delay=0.05)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "慢任务"})
+            assert websocket.receive_json()["type"] == "text_delta"
+            assert client.post("/api/compact", json={}).status_code == 409
+            websocket.send_json({"type": "cancel"})
+            receive_until_done(websocket)
+
+
+def test_manual_compact_persists_boundary_and_restores(build_client):
+    summary = "手动压缩摘要：关键文件 /project/src/auth.py"
+    responses = [
+        [
+            TextDelta(
+                text=f"<analysis>草稿</analysis><summary>{summary}</summary>"
+            )
+        ]
+    ]
+    app, _ = build_client(responses=responses)
+
+    with TestClient(app) as client:
+        session_id = client.get("/api/state").json()["session_id"]
+        conversation = app.state.conversation
+        session = app.state.current_session
+        for index in range(4):
+            user = conversation.add_user_message(f"问题 {index} " + "u" * 3_000)
+            session.append_message(user)
+            assistant = conversation.add_assistant_message(
+                f"回答 {index} " + "a" * 3_000
+            )
+            session.append_message(assistant)
+
+        response = client.post("/api/compact", json={})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "compacted"
+        assert data["before_tokens"] > data["after_tokens"] > 0
+        assert data["messages"][0]["role"] == "user"
+        assert summary in data["messages"][0]["content"]
+
+        raw = session.path.read_text(encoding="utf-8")
+        assert '"compact_boundary"' in raw
+
+        loaded = client.post(f"/api/sessions/{session_id}/load").json()
+        assert [message["role"] for message in loaded["messages"]] == [
+            message["role"] for message in data["messages"]
+        ]
+        assert loaded["messages"][0]["content"] == data["messages"][0]["content"]
+        state = client.get("/api/state").json()
+        assert state["context_tokens"] > 0
+        assert state["context_window"] == 128_000
+
+
+def test_ws_auto_compact_broadcasts_event(build_client):
+    responses = [
+        [TextDelta(text="<summary>自动压缩摘要</summary>")],
+        [TextDelta(text="回答完成"), StreamEnd(input_tokens=1, output_tokens=1)],
+    ]
+    app, clients = build_client(
+        responses=responses,
+        config=make_config_with_context_window(8_000),
+    )
+
+    with TestClient(app) as client:
+        conversation = app.state.conversation
+        for index in range(5):
+            conversation.add_user_message(f"U{index} " + "x" * 3_000)
+            conversation.add_assistant_message(f"A{index} " + "y" * 3_000)
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "继续"})
+            events = receive_until_done(websocket)
+
+        types = [event["type"] for event in events]
+        assert "compact" in types
+        assert types.index("compact") < types.index("text_delta")
+        compact_event = events[types.index("compact")]
+        assert compact_event["before_tokens"] > compact_event["after_tokens"]
+        assert "已压缩上下文" in compact_event["message"]
+
+        fake = clients[0]
+        assert fake.tools_passed[0] is None
+        assert len(fake.calls[0]) == 1
+        assert fake.calls[0][0]["role"] == "user"
+        assert fake.system_prompts[0] != ""
+
+        raw = app.state.current_session.path.read_text(encoding="utf-8")
+        assert '"compact_boundary"' in raw
+
+
+def test_rollback_after_compaction_preserves_audit_log(build_client):
+    app, _ = build_client(error=RuntimeError("boom"))
+
+    with TestClient(app) as client:
+        session = app.state.current_session
+        session.append_message(Message(role="user", content="最早的问题"))
+        session.append_message(Message(role="assistant", content="最早的回答"))
+        session.append_compact_boundary(
+            "压缩摘要",
+            [Message(role="assistant", content="保留的答复")],
+            summary_content="压缩后的摘要正文",
+        )
+        app.state.session_manager.load_into_conversation(
+            session.session_id,
+            app.state.conversation,
+        )
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "会失败的新问题"})
+            message = websocket.receive_json()
+            assert message["type"] == "error"
+
+        deadline = time.time() + 4
+        raw = session.path.read_text(encoding="utf-8")
+        while time.time() < deadline and "会失败的新问题" in raw:
+            time.sleep(0.02)
+            raw = session.path.read_text(encoding="utf-8")
+
+        assert "最早的问题" in raw
+        assert "最早的回答" in raw
+        assert '"compact_boundary"' in raw
+        assert "会失败的新问题" not in raw
+
+        loaded = session.load_messages()
+        assert loaded[0].content == "压缩后的摘要正文"
+        assert loaded[1].content == "保留的答复"

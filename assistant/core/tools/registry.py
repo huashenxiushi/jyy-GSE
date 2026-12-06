@@ -70,6 +70,7 @@ class ToolRegistry:
         name: str,
         arguments: dict[str, Any],
         timeout: float = DEFAULT_TOOL_TIMEOUT,
+        truncate: bool = True,
     ) -> ToolResult:
         tool = self.get(name)
         if tool is None:
@@ -102,7 +103,7 @@ class ToolRegistry:
         except Exception as exc:  # noqa: BLE001 - 工具异常统一转为结构化结果
             return ToolResult(output=f"Error executing '{name}': {exc}", is_error=True)
 
-        if len(result.output) > MAX_OUTPUT_CHARS:
+        if truncate and len(result.output) > MAX_OUTPUT_CHARS:
             total = len(result.output)
             result = ToolResult(
                 output=result.output[:MAX_OUTPUT_CHARS]

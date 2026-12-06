@@ -19,8 +19,10 @@ from pydantic import BaseModel
 from assistant.core.agent import Agent, AgentMode, EffortLevel
 from assistant.core.client import LLMClient, create_client
 from assistant.core.config import AppConfig, ConfigError, ProviderConfig, load_config
+from assistant.core.context import CompactCircuitBreaker, RecoveryState
 from assistant.core.conversation import ConversationManager, Message
 from assistant.core.events import (
+    AgentCompactNotification,
     AgentError,
     AgentLoopComplete,
     AgentPermissionRequest,
@@ -82,6 +84,10 @@ class ApprovalRequest(BaseModel):
 
 class KnowledgeReindexRequest(BaseModel):
     force: bool = False
+
+
+class CompactRequest(BaseModel):
+    focus: str = ""
 
 
 @dataclass
@@ -245,12 +251,19 @@ def create_app(
     app.state.connections: set[WebSocket] = set()
     app.state.cancel_event: asyncio.Event | None = None
     app.state.active_events: list[dict[str, Any]] = []
+    app.state.compact_breaker = CompactCircuitBreaker()
+    app.state.recovery_state = RecoveryState()
     app.state.total_usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_read_tokens": 0,
         "cache_creation_tokens": 0,
     }
+
+    def _reset_compression_state() -> None:
+        """会话切换/清空时重置压缩熔断与恢复快照，避免跨会话泄漏。"""
+        app.state.compact_breaker = CompactCircuitBreaker()
+        app.state.recovery_state = RecoveryState()
 
     @app.get("/")
     async def index() -> HTMLResponse:
@@ -386,6 +399,8 @@ def create_app(
             "current_provider": app.state.current_provider.name,
             "running": _is_generating(app),
             "usage": dict(app.state.total_usage),
+            "context_tokens": app.state.conversation.current_tokens(),
+            "context_window": app.state.current_provider.context_window,
             "messages": app.state.conversation.to_public_history(),
             "active_events": list(app.state.active_events),
             "pending_approvals": [
@@ -397,6 +412,57 @@ def create_app(
     @app.get("/api/history")
     async def history() -> dict:
         return {"messages": app.state.conversation.to_public_history()}
+
+    @app.post("/api/compact")
+    async def compact_context(payload: CompactRequest | None = None) -> dict:
+        if _is_generating(app):
+            raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
+
+        focus = payload.focus if payload is not None else ""
+        session = app.state.current_session
+        provider = app.state.current_provider
+        agent = Agent(
+            client=app.state.client,
+            registry=app.state.tool_registry,
+            protocol=provider.protocol,
+            mode=app.state.mode,
+            work_dir=project_root,
+            context_window=provider.context_window,
+            sessions_dir=app.state.session_manager.sessions_dir,
+            session_id=session.session_id,
+            transcript_path=str(session.path),
+            enable_context_compression=True,
+            compact_breaker=app.state.compact_breaker,
+            recovery_state=app.state.recovery_state,
+        )
+        result = await agent.manual_compact(
+            app.state.conversation,
+            focus=focus,
+        )
+        if not isinstance(result, AgentCompactNotification):
+            return {"status": "skipped", "message": result.message}
+
+        if result.boundary is not None:
+            session.append_compact_boundary(
+                result.boundary.summary,
+                list(result.boundary.keep),
+                result.boundary.summary_content,
+            )
+        await _broadcast(
+            {
+                "type": "compact",
+                "before_tokens": result.before_tokens,
+                "after_tokens": result.after_tokens,
+                "message": result.message,
+            }
+        )
+        return {
+            "status": "compacted",
+            "before_tokens": result.before_tokens,
+            "after_tokens": result.after_tokens,
+            "message": result.message,
+            "messages": app.state.conversation.to_public_history(),
+        }
 
     @app.post("/api/provider")
     async def switch_provider(payload: ProviderSwitchRequest) -> dict[str, str]:
@@ -436,6 +502,7 @@ def create_app(
         app.state.current_session.clear()
         app.state.permission_checker.clear_session_allows()
         app.state.active_skills.clear()
+        _reset_compression_state()
         app.state.total_usage = {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -463,6 +530,7 @@ def create_app(
         app.state.conversation.clear()
         app.state.permission_checker.clear_session_allows()
         app.state.active_skills.clear()
+        _reset_compression_state()
         app.state.total_usage = {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -486,6 +554,7 @@ def create_app(
         app.state.current_session = session
         app.state.permission_checker.clear_session_allows()
         app.state.active_skills.clear()
+        _reset_compression_state()
         app.state.total_usage = {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -496,13 +565,6 @@ def create_app(
             "session_id": session.session_id,
             "messages": app.state.conversation.to_public_history(),
         }
-
-    def _rewrite_current_session() -> None:
-        """把内存历史重新写回当前 JSONL（仅用于失败回滚后的清理）。"""
-        session = app.state.current_session
-        session.clear()
-        for message in app.state.conversation.get_messages():
-            session.append_message(message)
 
     async def _broadcast(payload: dict[str, Any]) -> None:
         """向所有活跃连接广播；死连接自动剔除，绝不影响后台任务。"""
@@ -594,6 +656,13 @@ def create_app(
             skill_loader=app.state.skill_loader,
             active_skills=app.state.active_skills,
             use_structured_prompt=True,
+            context_window=provider.context_window,
+            sessions_dir=app.state.session_manager.sessions_dir,
+            session_id=session.session_id,
+            transcript_path=str(session.path),
+            enable_context_compression=True,
+            compact_breaker=app.state.compact_breaker,
+            recovery_state=app.state.recovery_state,
         )
 
         user_message = conversation_manager.add_user_message(content)
@@ -676,6 +745,21 @@ def create_app(
                     await _broadcast(
                         {"type": "error", "message": event.message}
                     )
+                elif isinstance(event, AgentCompactNotification):
+                    if event.boundary is not None:
+                        session.append_compact_boundary(
+                            event.boundary.summary,
+                            list(event.boundary.keep),
+                            event.boundary.summary_content,
+                        )
+                    await emit(
+                        {
+                            "type": "compact",
+                            "before_tokens": event.before_tokens,
+                            "after_tokens": event.after_tokens,
+                            "message": event.message,
+                        }
+                    )
                 elif isinstance(event, AgentLoopComplete):
                     app.state.total_usage["input_tokens"] += (
                         event.total_input_tokens
@@ -690,9 +774,10 @@ def create_app(
                         event.total_cache_creation_tokens
                     )
                     if event.stop_reason in ("error", "cancelled"):
-                        # 首轮空回复就失败/取消时，回滚刚写入的孤立 user 消息。
+                        # 首轮空回复就失败/取消时，仅移除刚写入的孤立 user 记录，
+                        # 保留更早的原始日志与 compact_boundary 供审计/恢复。
                         if conversation_manager.pop_last_if_user() is not None:
-                            _rewrite_current_session()
+                            session.pop_last_record()
                     if event.stop_reason != "error":
                         await _broadcast(
                             {
@@ -705,7 +790,7 @@ def create_app(
                         )
         except asyncio.CancelledError:
             if conversation_manager.pop_last_if_user() is not None:
-                _rewrite_current_session()
+                session.pop_last_record()
             with contextlib.suppress(Exception):
                 await _broadcast(
                     {

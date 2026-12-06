@@ -9,8 +9,9 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from assistant.core.context import COMPACT_BRIDGE_ACK
 from assistant.core.conversation import (
     ConversationManager,
     Message,
@@ -19,6 +20,7 @@ from assistant.core.conversation import (
 )
 
 DEFAULT_SESSIONS_DIR = Path(".assistant/sessions")
+COMPACT_BOUNDARY_TYPE = "compact_boundary"
 _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -137,6 +139,39 @@ class SessionSummary:
     updated_at: float
 
 
+def _parse_compact_boundary(
+    line: str,
+) -> tuple[str, str, tuple[Message, ...]] | None:
+    """解析一行 compact_boundary 记录；非边界或损坏记录返回 None。"""
+    try:
+        data = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or data.get("type") != COMPACT_BOUNDARY_TYPE:
+        return None
+
+    content = data.get("content")
+    if not isinstance(content, dict):
+        return None
+    summary = content.get("summary")
+    summary_content = content.get("summary_content", "")
+    if not isinstance(summary, str) or not isinstance(summary_content, str):
+        return None
+
+    raw_keep = content.get("keep", [])
+    if not isinstance(raw_keep, list):
+        return None
+    keep: list[Message] = []
+    for item in raw_keep:
+        if not isinstance(item, dict):
+            return None
+        parsed = record_to_message(json.dumps(item, ensure_ascii=False))
+        if parsed is None:
+            return None
+        keep.append(parsed[0])
+    return summary, summary_content, tuple(keep)
+
+
 @dataclass(frozen=True)
 class Session:
     """单个会话，对应一个 JSONL 文件。"""
@@ -144,12 +179,12 @@ class Session:
     session_id: str
     path: Path
 
-    def append_message(self, message: Message) -> None:
+    def _append_record(self, record: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(
                 json.dumps(
-                    message_to_record(message),
+                    record,
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
@@ -157,17 +192,87 @@ class Session:
             )
             handle.flush()
 
+    def append_message(self, message: Message) -> None:
+        self._append_record(message_to_record(message))
+
+    def append_compact_boundary(
+        self,
+        summary: str,
+        keep: Sequence[Message],
+        summary_content: str = "",
+    ) -> None:
+        """追加一条压缩边界记录；磁盘上先前的完整日志保持不动（供审计）。"""
+        self._append_record(
+            {
+                "type": COMPACT_BOUNDARY_TYPE,
+                "role": "system",
+                "content": {
+                    "summary": summary,
+                    "summary_content": summary_content,
+                    "keep": [message_to_record(message) for message in keep],
+                },
+                "ts": time.time(),
+            }
+        )
+
     def load_messages(self) -> list[Message]:
+        """从最后一条 compact_boundary 展开；无边界时行为与原来完全一致。"""
         if not self.path.is_file():
             return []
-        messages: list[Message] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
+
+        entries: list[tuple[int, Message]] = []
+        boundary_index = -1
+        boundary: tuple[str, str, tuple[Message, ...]] | None = None
+
+        for index, line in enumerate(
+            self.path.read_text(encoding="utf-8").splitlines()
+        ):
             if not line.strip():
+                continue
+            parsed_boundary = _parse_compact_boundary(line)
+            if parsed_boundary is not None:
+                boundary_index = index
+                boundary = parsed_boundary
                 continue
             parsed = record_to_message(line)
             if parsed is not None:
-                messages.append(parsed[0])
-        return messages
+                entries.append((index, parsed[0]))
+
+        if boundary is None:
+            return [message for _, message in entries]
+
+        summary, summary_content, keep = boundary
+        if not summary_content:
+            summary_content = (
+                "本次会话延续自之前的对话，因上下文空间不足进行了压缩。"
+                "以下是早期对话的摘要：\n\n" + summary
+            )
+        rebuilt = [Message(role="user", content=summary_content)]
+        if keep and keep[0].role == "user":
+            rebuilt.append(Message(role="assistant", content=COMPACT_BRIDGE_ACK))
+        rebuilt.extend(keep)
+        rebuilt.extend(
+            message
+            for index, message in entries
+            if index > boundary_index
+        )
+        return rebuilt
+
+    def pop_last_record(self) -> bool:
+        """仅移除 JSONL 最后一行非空记录，保留更早的审计日志与 compact_boundary。"""
+        if not self.path.is_file():
+            return False
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        for index in range(len(lines) - 1, -1, -1):
+            if not lines[index].strip():
+                continue
+            del lines[index]
+            content = "\n".join(lines)
+            if content:
+                content += "\n"
+            self.path.write_text(content, encoding="utf-8")
+            return True
+        return False
 
     def clear(self) -> None:
         if self.path.exists():

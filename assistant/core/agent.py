@@ -6,11 +6,21 @@ import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from assistant.core.client import LLMClient
+from assistant.core.context import (
+    CompactCircuitBreaker,
+    CompactEvent,
+    RecoveryState,
+    apply_tool_result_budget,
+    auto_compact,
+    is_spill_readback,
+    spill_dir,
+    spill_single_tool_result,
+)
 from assistant.core.conversation import (
     ConversationManager,
     Message,
@@ -19,6 +29,7 @@ from assistant.core.conversation import (
     ToolUseBlock,
 )
 from assistant.core.events import (
+    AgentCompactNotification,
     AgentError,
     AgentEvent,
     AgentLoopComplete,
@@ -51,6 +62,7 @@ from assistant.core.prompts import (
     detect_environment,
     wrap_system_reminder,
 )
+from assistant.core.session import DEFAULT_SESSIONS_DIR
 from assistant.core.skills.loader import SkillLoader
 from assistant.core.tools.base import ToolResult
 from assistant.core.tools.registry import ToolRegistry
@@ -64,6 +76,7 @@ EFFORT_MAX_ITERATIONS: dict[EffortLevel, int] = {
     "high": 40,
 }
 MAX_CONSECUTIVE_TOOL_ERROR_TURNS = 3
+MAX_RECOVERY_FILE_BYTES = 2 * 1024 * 1024
 
 PLAN_MODE_PROMPT = (
     "当前处于 PLAN（只读规划）模式：你只能使用只读工具调研信息并输出清晰、可执行的计划，"
@@ -195,6 +208,13 @@ class Agent:
         skill_loader: SkillLoader | None = None,
         active_skills: dict[str, str] | None = None,
         use_structured_prompt: bool = False,
+        context_window: int = 128_000,
+        sessions_dir: str | Path | None = None,
+        session_id: str = "",
+        transcript_path: str = "",
+        enable_context_compression: bool = False,
+        compact_breaker: CompactCircuitBreaker | None = None,
+        recovery_state: RecoveryState | None = None,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -209,6 +229,13 @@ class Agent:
         self.skill_loader = skill_loader
         self.active_skills = active_skills if active_skills is not None else {}
         self.use_structured_prompt = use_structured_prompt
+        self.context_window = context_window
+        self.sessions_dir = sessions_dir
+        self.session_id = session_id
+        self.transcript_path = transcript_path
+        self.enable_context_compression = enable_context_compression
+        self.compact_breaker = compact_breaker or CompactCircuitBreaker()
+        self.recovery_state = recovery_state or RecoveryState()
 
     def _notify(self, message: Message) -> None:
         if self.on_message is not None:
@@ -351,6 +378,111 @@ class Agent:
             ]
         return [schema for schema in schemas if schema["name"] in read_only_names]
 
+    # ------------------------------------------------------------------
+    # 上下文压缩（Step 8）
+    # ------------------------------------------------------------------
+
+    def _tool_results_dir(self) -> Path:
+        sessions_dir = (
+            Path(self.sessions_dir)
+            if self.sessions_dir is not None
+            else DEFAULT_SESSIONS_DIR
+        )
+        return spill_dir(sessions_dir, self.session_id)
+
+    def _record_usage_anchor(
+        self,
+        conversation: ConversationManager,
+        response: LLMResponse,
+    ) -> None:
+        if not self.enable_context_compression:
+            return
+        conversation.record_usage_anchor(
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
+            cache_read_tokens=response.cache_read_tokens,
+            cache_creation_tokens=response.cache_creation_tokens,
+            protocol=self.protocol,
+        )
+
+    def _record_recovery(
+        self,
+        call: ToolCallComplete,
+        result: ToolResult,
+        arguments: Mapping[str, Any],
+    ) -> None:
+        """成功执行 read_file / load_skill 后记录压缩恢复快照。"""
+        if not self.enable_context_compression or result.is_error:
+            return
+
+        if call.tool_name == "read_file":
+            raw = arguments.get("file_path")
+            if not isinstance(raw, str) or not raw:
+                return
+            work_dir = self._effective_work_dir()
+            path = Path(raw)
+            resolved = (
+                path.resolve()
+                if path.is_absolute()
+                else (work_dir / path).resolve()
+            )
+            try:
+                resolved.relative_to(work_dir.resolve())
+                if not resolved.is_file():
+                    return
+                if resolved.stat().st_size > MAX_RECOVERY_FILE_BYTES:
+                    return
+            except (OSError, ValueError):
+                return
+            self.recovery_state.record_file_read(str(resolved), result.output)
+            return
+
+        if call.tool_name == "load_skill":
+            name = arguments.get("name")
+            if isinstance(name, str) and name:
+                self.recovery_state.record_skill_invocation(name, result.output)
+
+    def _prepare_tool_results(
+        self,
+        tool_results: list[ToolResultBlock],
+        call_arguments: Mapping[str, dict[str, Any]],
+    ) -> list[ToolResultBlock]:
+        """Layer 1：批次结果进入历史前完成单条落盘与聚合预算。"""
+        if not self.enable_context_compression or not tool_results:
+            return tool_results
+
+        session_dir = self._tool_results_dir()
+        work_dir = self._effective_work_dir()
+        exempt_ids = {
+            result.tool_use_id
+            for result in tool_results
+            if is_spill_readback(
+                result.tool_name,
+                call_arguments.get(result.tool_use_id, {}),
+                session_dir,
+                work_dir,
+            )
+        }
+
+        prepared: list[ToolResultBlock] = []
+        for result in tool_results:
+            if result.tool_use_id in exempt_ids:
+                prepared.append(result)
+                continue
+            content, spilled = spill_single_tool_result(
+                result.tool_use_id,
+                result.content,
+                session_dir,
+            )
+            if spilled:
+                # 单条已落盘的结果不再参与聚合预算，避免二次包装嵌套预览。
+                exempt_ids.add(result.tool_use_id)
+                prepared.append(replace(result, content=content))
+            else:
+                prepared.append(result)
+
+        return apply_tool_result_budget(prepared, session_dir, exempt_ids)
+
     def _save_partial(
         self,
         conversation: ConversationManager,
@@ -364,6 +496,7 @@ class Agent:
             response.thinking or None,
             thinking_blocks=response.thinking_blocks,
         )
+        self._record_usage_anchor(conversation, response)
         self._notify(message)
 
     async def _execute_one(
@@ -373,6 +506,7 @@ class Agent:
         arguments: dict[str, Any] | None = None,
     ) -> tuple[ToolResult, float]:
         start = time.perf_counter()
+        effective_arguments = call.arguments if arguments is None else arguments
         if call.parse_error:
             result = ToolResult(
                 output=f"Error: invalid tool arguments JSON: {call.parse_error}",
@@ -390,8 +524,10 @@ class Agent:
             else:
                 result = await self.registry.execute_tool(
                     call.tool_name,
-                    call.arguments if arguments is None else arguments,
+                    effective_arguments,
+                    truncate=not self.enable_context_compression,
                 )
+                self._record_recovery(call, result, effective_arguments)
         return result, time.perf_counter() - start
 
     async def _execute_with_permission(
@@ -564,6 +700,35 @@ class Agent:
                 return
 
             turn += 1
+
+            if self.enable_context_compression:
+                compact_result = await auto_compact(
+                    conversation,
+                    self.client,
+                    self.context_window,
+                    self._tool_results_dir(),
+                    protocol=self.protocol,
+                    manual=False,
+                    breaker=self.compact_breaker,
+                    recovery=self.recovery_state,
+                    tool_schemas=active_schemas,
+                    transcript_path=self.transcript_path,
+                )
+                if isinstance(compact_result, CompactEvent):
+                    yield AgentCompactNotification(
+                        before_tokens=compact_result.before_tokens,
+                        after_tokens=compact_result.after_tokens,
+                        message=(
+                            "已压缩上下文："
+                            f"{compact_result.before_tokens:,} → "
+                            f"{compact_result.after_tokens:,} tokens"
+                        ),
+                        boundary=compact_result.boundary,
+                    )
+                elif isinstance(compact_result, str):
+                    # 熔断只跳过压缩，不阻断本轮正常对话。
+                    yield AgentError(message=compact_result)
+
             collector = StreamCollector()
             api_messages = conversation.to_api_messages(self.protocol)
             if self.use_structured_prompt:
@@ -643,6 +808,7 @@ class Agent:
                         thinking_blocks=response.thinking_blocks,
                     )
                     self._notify(message)
+                self._record_usage_anchor(conversation, response)
                 yield AgentLoopComplete(
                     total_turns=turn,
                     total_input_tokens=total_in,
@@ -667,10 +833,14 @@ class Agent:
                 tool_uses=tool_uses,
                 thinking_blocks=response.thinking_blocks,
             )
+            self._record_usage_anchor(conversation, response)
             self._notify(assistant_message)
             tool_rounds += 1
 
             all_calls = list(response.tool_calls)
+            call_arguments = {
+                call.tool_id: call.arguments for call in all_calls
+            }
             batches = partition_tool_calls(
                 all_calls,
                 self.registry,
@@ -703,7 +873,12 @@ class Agent:
                     except asyncio.CancelledError:
                         for call in all_calls[processed:]:
                             result_blocks.append(_interrupted_result(call))
-                        message = conversation.add_tool_results_message(result_blocks)
+                        message = conversation.add_tool_results_message(
+                            self._prepare_tool_results(
+                                result_blocks,
+                                call_arguments,
+                            )
+                        )
                         self._notify(message)
                         raise
 
@@ -743,7 +918,12 @@ class Agent:
                     except asyncio.CancelledError:
                         for remaining in all_calls[processed:]:
                             result_blocks.append(_interrupted_result(remaining))
-                        message = conversation.add_tool_results_message(result_blocks)
+                        message = conversation.add_tool_results_message(
+                            self._prepare_tool_results(
+                                result_blocks,
+                                call_arguments,
+                            )
+                        )
                         self._notify(message)
                         raise
                     if outcome is None:
@@ -784,7 +964,9 @@ class Agent:
                         is_error=True,
                         elapsed=0.0,
                     )
-                message = conversation.add_tool_results_message(result_blocks)
+                message = conversation.add_tool_results_message(
+                    self._prepare_tool_results(result_blocks, call_arguments)
+                )
                 self._notify(message)
                 yield AgentLoopComplete(
                     total_turns=turn,
@@ -796,7 +978,9 @@ class Agent:
                 )
                 return
 
-            message = conversation.add_tool_results_message(result_blocks)
+            message = conversation.add_tool_results_message(
+                self._prepare_tool_results(result_blocks, call_arguments)
+            )
             self._notify(message)
 
             if all(block.is_error for block in result_blocks):
@@ -817,3 +1001,38 @@ class Agent:
                     stop_reason="consecutive_tool_errors",
                 )
                 return
+
+    async def manual_compact(
+        self,
+        conversation: ConversationManager,
+        *,
+        focus: str = "",
+    ) -> AgentCompactNotification | AgentError:
+        """手动触发 Layer 2 压缩（绕过阈值与熔断器）。"""
+        result = await auto_compact(
+            conversation,
+            self.client,
+            self.context_window,
+            self._tool_results_dir(),
+            protocol=self.protocol,
+            manual=True,
+            breaker=self.compact_breaker,
+            recovery=self.recovery_state,
+            tool_schemas=self._active_schemas(self.mode),
+            transcript_path=self.transcript_path,
+            focus=focus,
+        )
+        if isinstance(result, CompactEvent):
+            return AgentCompactNotification(
+                before_tokens=result.before_tokens,
+                after_tokens=result.after_tokens,
+                message=(
+                    "已压缩上下文："
+                    f"{result.before_tokens:,} → "
+                    f"{result.after_tokens:,} tokens"
+                ),
+                boundary=result.boundary,
+            )
+        if isinstance(result, str):
+            return AgentError(message=result)
+        return AgentError(message="当前对话较短，暂无可压缩的早期历史")

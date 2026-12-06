@@ -161,6 +161,16 @@ class AgentError:
     message: str
 
 
+@dataclass(frozen=True)
+class AgentCompactNotification:
+    """上下文压缩完成通知（boundary 供上层持久化为 compact_boundary）。"""
+
+    before_tokens: int
+    after_tokens: int
+    message: str
+    boundary: Any = None
+
+
 # ---------------------------------------------------------------------------
 # 人在回路（HITL）审批事件
 # ---------------------------------------------------------------------------
@@ -200,5 +210,6 @@ AgentEvent = (
     | AgentTurnComplete
     | AgentLoopComplete
     | AgentError
+    | AgentCompactNotification
     | AgentPermissionRequest
 )

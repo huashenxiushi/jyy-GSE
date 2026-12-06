@@ -113,6 +113,43 @@
       border-color: #cbd5e1;
     }
 
+    .context-capsule {
+      display: inline-flex;
+      align-items: center;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .context-capsule.warn {
+      color: var(--danger);
+      border-color: #fecaca;
+    }
+
+    .compact-divider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 14px 0;
+      color: var(--muted);
+      font-size: 12px;
+      text-align: center;
+    }
+
+    .compact-divider::before,
+    .compact-divider::after {
+      content: "";
+      flex: 1 1 auto;
+      height: 1px;
+      background: var(--border);
+    }
+
     .mode-picker {
       position: relative;
     }
@@ -1010,6 +1047,8 @@
             </button>
           </div>
         </div>
+        <span id="contextCapsule" class="context-capsule" title="当前上下文占用（估算）">— / —</span>
+        <button id="compactBtn" class="ghost-btn" type="button" title="压缩上下文并保留近期原文">压缩</button>
         <button id="kbToggleBtn" class="ghost-btn" type="button">知识库</button>
         <select id="sessionSelect" aria-label="历史会话"></select>
         <button id="newSessionBtn" class="ghost-btn" type="button">+ 新会话</button>
@@ -1067,6 +1106,8 @@
     const modeMenu = document.getElementById("modeMenu");
     const statusDot = document.getElementById("statusDot");
     const toastEl = document.getElementById("toast");
+    const compactBtn = document.getElementById("compactBtn");
+    const contextCapsule = document.getElementById("contextCapsule");
     const kbToggleBtn = document.getElementById("kbToggleBtn");
     const kbDrawer = document.getElementById("kbDrawer");
     const kbBackdrop = document.getElementById("kbBackdrop");
@@ -1088,6 +1129,8 @@
     let kbDocsCache = [];
     let kbRequestSeq = 0;
     let kbStatsLoaded = false;
+    let contextTokens = 0;
+    let contextWindow = 128000;
 
     /* ---------- 轻量 Markdown 渲染（转义优先，防 XSS） ---------- */
 
@@ -1219,7 +1262,59 @@
       sessionSelect.disabled = value;
       newSessionBtn.disabled = value;
       modeTrigger.disabled = value;
+      compactBtn.disabled = value;
       if (value) closeModeMenu();
+    }
+
+    /* ---------- 上下文占用与压缩 ---------- */
+
+    function formatTokens(value) {
+      const number = Math.max(0, Number(value) || 0);
+      if (number >= 1000) {
+        const k = number / 1000;
+        return (Number.isInteger(k) ? String(k) : k.toFixed(1)) + "K";
+      }
+      return String(number);
+    }
+
+    function renderContextCapsule() {
+      contextCapsule.textContent =
+        formatTokens(contextTokens) + " / " + formatTokens(contextWindow);
+      contextCapsule.classList.toggle(
+        "warn",
+        contextWindow > 0 && contextTokens >= contextWindow * 0.8
+      );
+    }
+
+    function applyContextUsage(tokens, windowSize) {
+      contextTokens = Number(tokens) || 0;
+      contextWindow = Number(windowSize) || 128000;
+      renderContextCapsule();
+    }
+
+    async function refreshContextUsage() {
+      const state = await apiFetch("/api/state");
+      applyContextUsage(state.context_tokens, state.context_window);
+    }
+
+    function appendCompactDivider(text) {
+      const label = text || "已压缩上下文";
+      // 仅与紧邻上一条分割线去重，避免 REST + WS 重复插入，
+      // 同时允许同一会话多次压缩显示多条分割线。
+      const last = messagesEl.lastElementChild;
+      if (
+        last &&
+        last.classList.contains("compact-divider") &&
+        last.dataset.label === label
+      ) {
+        return;
+      }
+      const divider = document.createElement("div");
+      divider.className = "compact-divider";
+      divider.dataset.label = label;
+      divider.textContent = label;
+      messagesEl.appendChild(divider);
+      scrollToBottom();
     }
 
     /* ---------- 消息渲染 ---------- */
@@ -1758,7 +1853,15 @@
           clearUnresolvedApprovalCards();
           setGenerating(false);
           refreshSessions().catch(() => {});
+          refreshContextUsage().catch(() => {});
           scrollToBottom();
+          break;
+
+        case "compact":
+          finalizeStreaming();
+          appendCompactDivider(data.message);
+          if (data.message) showToast(data.message);
+          refreshContextUsage().catch(() => {});
           break;
 
         case "error":
@@ -1903,6 +2006,7 @@
       currentSessionId = state.session_id;
       renderHistory(state.messages || []);
       setGenerating(Boolean(state.running));
+      applyContextUsage(state.context_tokens, state.context_window);
 
       if (state.running) {
         // 重连时把后台任务已广播过的事件按顺序回放，无缝接续进度。
@@ -1964,6 +2068,7 @@
           body: JSON.stringify({ name: target }),
         });
         currentProviderName = data.current;
+        refreshContextUsage().catch(() => {});
       } catch (error) {
         showToast(error.message);
         providerSelect.value = currentProviderName;
@@ -2305,6 +2410,7 @@
         streamState = null;
         renderHistory(data.messages || []);
         setGenerating(false);
+        refreshContextUsage().catch(() => {});
       } catch (error) {
         showToast(error.message);
         refreshSessions().catch(() => {});
@@ -2323,6 +2429,7 @@
         renderHistory([]);
         setGenerating(false);
         await refreshSessions();
+        refreshContextUsage().catch(() => {});
         inputEl.focus();
       } catch (error) {
         showToast(error.message);
@@ -2335,8 +2442,36 @@
         messagesEl.innerHTML = "";
         streamState = null;
         refreshSessions().catch(() => {});
+        refreshContextUsage().catch(() => {});
       } catch (error) {
         showToast(error.message);
+      }
+    });
+
+    compactBtn.addEventListener("click", async () => {
+      if (generating) {
+        showToast("正在生成回复，请等待或点击停止");
+        return;
+      }
+      compactBtn.disabled = true;
+      try {
+        const data = await apiFetch("/api/compact", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ focus: "" }),
+        });
+        if (data.status === "compacted") {
+          renderHistory(data.messages || []);
+          appendCompactDivider(data.message);
+          showToast(data.message || "上下文已压缩");
+          await refreshContextUsage();
+        } else {
+          showToast(data.message || "当前无需压缩");
+        }
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        compactBtn.disabled = false;
       }
     });
 

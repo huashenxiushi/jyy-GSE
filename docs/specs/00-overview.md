@@ -85,23 +85,25 @@ GSE/
 
 ## 4. 分步演进路线
 
-### Phase 1（前 5 天冲刺）：核心底座 + Lab 1 完整闭环
+> **实际执行顺序调整说明**：Step 5B 完成后，优先完成核心引擎与 Lab 2（`Step 8 → Step 9 → Step 10 → Step 11`），再集中完成 Lab 1 外部集成（`Step 6 smail → Step 7 ehall`）与 Lab 3（`Step 12`）。保留原有编号不变以维持文档索引连续性。
+
+### Phase 1（核心底座 + Lab 1 知识库）
 - **Step 1**：YAML 6 字段多 Provider 流式对话 + DeepSeek 思考流 + 移动端单页 HTML Web（`step01-web-chat.md`）
 - **Step 2**：统一 `Tool` 接口 + `ToolRegistry` + 6 个基础工具 + 流式工具调用解析
 - **Step 3**：异步 `Agent Loop` + 事件流 + 后台任务执行 + JSONL 持久化与断线恢复
 - **Step 4**：五层防御权限系统 + 手机端可编辑业务审批卡片
 - **Step 5A**：结构化 7 模块系统提示词与缓存通道 + 三层项目指令（安全 `@include`）+ 四类自动记忆与索引注入 + 两阶段轻量 Skill 能力包（`step05a-context-memory-skill.md`）
-- **Step 5B**：Lab 1 个人 Markdown 知识库（`knowledge/` 目录 + SQLite FTS5 增量索引 + 原文路径与行号精准溯源工具 + Web 查看与刷新）
-- **Step 6**：`smail` 持续联动（IMAP/SMTP + `Message-ID` 幂等去重 + 后台轮询 + 手机草稿审批）
-- **Step 7**：`ehall` 事务（Playwright 保守填报与登录态接管）+ 跨工具端到端闭环
-- **Step 8**：两层上下文压缩（大结果落盘 + 结构化摘要 + 失败熔断）与信息保留测试
+- **Step 5B**：Lab 1 个人 Markdown 知识库（`knowledge/` 目录 + SQLite FTS5 增量索引 + 原文路径与行号精准溯源工具 + Web 查看与刷新，`step05b-knowledge-base.md`）
 
-### Phase 2（12/9 – 12/15）：Lab 2 Deeper Research + MCP 扩展
+### Phase 2（核心引擎拉满 + Lab 2 Deeper Research，优先执行：8 → 9 → 10 → 11）
+- **Step 8**：两层上下文压缩（大结果落盘 + 结构化摘要 + 失败熔断 + 恢复状态与信息保留测试，`step08-context-compression.md`）
 - **Step 9**：斜杠命令分发 + 完整 Skill 执行模式 + Hook 自动化
 - **Step 10**：MCP 客户端（stdio + Streamable HTTP）+ 工具延迟加载（Tool Search）
 - **Step 11**：SubAgent / 多 Agent 并行协作与隔离 + **Lab 2 `Deeper Research`**（`effort` 档位 + BFS/DFS 探索与验证循环）
 
-### Phase 3（12/16 – 12/25）：Lab 3 蒸馏你自己 + 比赛打磨
+### Phase 3（Lab 1 外部集成 + Lab 3 蒸馏你自己，顺序：6 → 7 → 12）
+- **Step 6**：`smail` 持续联动（IMAP/SMTP + `Message-ID` 幂等去重 + 后台轮询 + 手机草稿审批）
+- **Step 7**：`ehall` 事务（Playwright 保守填报与登录态接管）+ 跨工具端到端闭环
 - **Step 12**：**Lab 3 `蒸馏你自己`**（Trajectory 导出 → 个人偏好 Benchmark → Prompt 自动评测与迭代闭环）+ 真实评测数据归档 + UI 与演示打磨
 
 ---

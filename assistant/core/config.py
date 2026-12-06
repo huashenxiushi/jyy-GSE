@@ -8,7 +8,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -31,7 +38,7 @@ def expand_env_vars(value: str) -> str:
 
 
 class ProviderConfig(BaseModel):
-    """单个模型供应商的 6 字段配置。"""
+    """单个模型供应商配置（context_window 可选，兼容既有 6 字段 config.yaml）。"""
 
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
@@ -41,6 +48,7 @@ class ProviderConfig(BaseModel):
     base_url: str
     api_key: str
     thinking: bool = False
+    context_window: int = Field(default=128_000, ge=8000)
 
     @field_validator("name", "model", "base_url", "api_key")
     @classmethod
@@ -82,16 +90,23 @@ class AppConfig(BaseModel):
         raise ConfigError(f"Unknown provider: {resolved}")
 
     def public_providers(self) -> list[dict[str, Any]]:
-        """返回可安全暴露给前端的脱敏配置（不含 api_key / base_url）。"""
-        return [
-            {
+        """返回可安全暴露给前端的脱敏配置（不含 api_key / base_url）。
+
+        `context_window` 仅在配置显式设置时透出，保证既有 6 字段 config.yaml
+        的公开结构完全不变。
+        """
+        public: list[dict[str, Any]] = []
+        for provider in self.providers:
+            item: dict[str, Any] = {
                 "name": provider.name,
                 "protocol": provider.protocol,
                 "model": provider.model,
                 "thinking": provider.thinking,
             }
-            for provider in self.providers
-        ]
+            if "context_window" in provider.model_fields_set:
+                item["context_window"] = provider.context_window
+            public.append(item)
+        return public
 
 
 def _expand_provider_secrets(raw: Any) -> None:

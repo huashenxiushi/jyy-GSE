@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+
+CHARS_PER_TOKEN = 3.5
+"""统一的字符/token 近似换算比率（零第三方 tokenizer 依赖）。"""
 
 
 @dataclass(frozen=True)
@@ -37,11 +42,30 @@ class Message:
     tool_results: tuple[ToolResultBlock, ...] = ()
 
 
+def estimate_tokens(messages: Sequence[Message]) -> int:
+    """按统一字符比率近似估算一组消息的 token 数。"""
+    total = 0
+    for message in messages:
+        total += len(message.content)
+        if message.thinking:
+            total += len(message.thinking)
+        for block in message.thinking_blocks:
+            total += len(block.thinking)
+        for tool_use in message.tool_uses:
+            total += len(tool_use.tool_name)
+            total += len(json.dumps(tool_use.arguments, ensure_ascii=False))
+        for tool_result in message.tool_results:
+            total += len(tool_result.content)
+    return int(total / CHARS_PER_TOKEN)
+
+
 class ConversationManager:
     """维护 user / assistant 交替的对话历史。"""
 
     def __init__(self) -> None:
         self._messages: list[Message] = []
+        self.baseline_tokens: int = 0
+        self.anchor_count: int = 0
 
     def add_user_message(self, content: str) -> Message:
         if not isinstance(content, str) or not content.strip():
@@ -77,15 +101,63 @@ class ConversationManager:
         if self._messages:
             last = self._messages[-1]
             if last.role == "user" and not last.tool_results:
-                return self._messages.pop()
+                removed = self._messages.pop()
+                self._reset_anchor_if_stale()
+                return removed
         return None
 
     def rollback_to(self, count: int) -> None:
         """将历史截断回指定条数，用于整轮回滚。"""
         del self._messages[max(0, count) :]
+        self._reset_anchor_if_stale()
 
     def get_messages(self) -> list[Message]:
         return list(self._messages)
+
+    def record_usage_anchor(
+        self,
+        input_tokens: int,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        protocol: Literal["openai", "anthropic"] = "openai",
+    ) -> None:
+        """记录一次真实 API 用量，作为后续 token 估算的基准锚点。
+
+        Anthropic 的 `input_tokens` 不含缓存部分，需要显式相加；
+        OpenAI / DeepSeek 的 `prompt_tokens` 已包含 `cached_tokens`，
+        再加一次 `cache_read_tokens` 会造成双重计数。
+        """
+        if protocol == "anthropic":
+            prompt_tokens = (
+                input_tokens + cache_read_tokens + cache_creation_tokens
+            )
+        else:
+            prompt_tokens = input_tokens
+        self.baseline_tokens = max(0, prompt_tokens + output_tokens)
+        self.anchor_count = len(self._messages)
+
+    def current_tokens(self) -> int:
+        """锚点基准 + 锚点之后新增消息的字符估算；无锚点时整体估算。"""
+        if (
+            self.baseline_tokens <= 0
+            or self.anchor_count > len(self._messages)
+        ):
+            return estimate_tokens(self._messages)
+        return self.baseline_tokens + estimate_tokens(
+            self._messages[self.anchor_count :]
+        )
+
+    def replace_history(self, new_messages: Sequence[Message]) -> None:
+        """整体替换历史并清零用量锚点（压缩重建后必须重新锚定）。"""
+        self._messages = list(new_messages)
+        self.baseline_tokens = 0
+        self.anchor_count = 0
+
+    def _reset_anchor_if_stale(self) -> None:
+        if len(self._messages) < self.anchor_count:
+            self.baseline_tokens = 0
+            self.anchor_count = 0
 
     def to_api_messages(
         self, protocol: Literal["openai", "anthropic"] = "openai"
@@ -126,6 +198,8 @@ class ConversationManager:
 
     def clear(self) -> None:
         self._messages.clear()
+        self.baseline_tokens = 0
+        self.anchor_count = 0
 
     @property
     def message_count(self) -> int:
