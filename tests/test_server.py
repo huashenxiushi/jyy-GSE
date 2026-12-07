@@ -2625,3 +2625,77 @@ def test_project_bound_local_directory_scopes_tools_and_state(
         restored_state = client.get("/api/state").json()
         assert restored_state["work_dir"] == default_work_dir
         assert restored_state["project"] is None
+
+
+def test_undo_last_turn_endpoint_restores_user_message_and_ui_cleanup(
+    build_client,
+    tmp_path,
+):
+    app, _ = build_client(
+        responses=[
+            [TextDelta(text="第一轮回答"), StreamEnd(input_tokens=6, output_tokens=5)],
+            [
+                ToolCallStart(tool_id="call_undo_1", tool_name="glob"),
+                ToolCallComplete(
+                    tool_id="call_undo_1",
+                    tool_name="glob",
+                    arguments={"pattern": "*.py"},
+                ),
+                StreamEnd(input_tokens=10, output_tokens=6),
+            ],
+            [TextDelta(text="第二轮回答"), StreamEnd(input_tokens=15, output_tokens=5)],
+        ]
+    )
+
+    with TestClient(app) as client:
+        # 校验前端页面已移除清空按钮、聊天框撤销按钮与消息数字，并在消息下方渲染时间与撤销
+        html = client.get("/").text
+        assert 'id="undoBtn"' not in html
+        assert 'id="clearBtn"' not in html
+        assert "sb-item-count" not in html
+        assert "user-msg-footer" in html
+        assert "user-undo-btn" in html
+
+        # 空会话撤销返回 400
+        assert client.post("/api/sessions/undo").status_code == 400
+
+        session_id = client.get("/api/state").json()["session_id"]
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "第一轮问题"})
+            receive_until_done(websocket)
+            websocket.send_json({"type": "chat", "content": "第二轮问题"})
+            receive_until_done(websocket)
+
+        state_before = client.get("/api/state").json()
+        assert len(state_before["message_timestamps"]) == len(state_before["messages"])
+        assert isinstance(state_before["message_timestamps"][0], float)
+
+        # 撤销第 2 轮（含工具调用与结果）：返回原提问，历史只剩第 1 轮
+        undo_second = client.post("/api/sessions/undo")
+        assert undo_second.status_code == 200
+        body2 = undo_second.json()
+        assert body2["undone"] is True
+        assert body2["user_message"] == "第二轮问题"
+        assert [(m["role"], m["content"]) for m in body2["messages"]] == [
+            ("user", "第一轮问题"),
+            ("assistant", "第一轮回答"),
+        ]
+        assert len(body2["message_timestamps"]) == 2
+
+        # 重新加载会话确认磁盘 JSONL 已同步截断
+        reloaded = client.post(f"/api/sessions/{session_id}/load").json()
+        assert [(m["role"], m["content"]) for m in reloaded["messages"]] == [
+            ("user", "第一轮问题"),
+            ("assistant", "第一轮回答"),
+        ]
+
+        # 继续撤销第 1 轮：返回第一轮问题且会话变空
+        undo_first = client.post("/api/sessions/undo")
+        assert undo_first.status_code == 200
+        body1 = undo_first.json()
+        assert body1["user_message"] == "第一轮问题"
+        assert body1["messages"] == []
+
+        # 再次撤销返回 400
+        assert client.post("/api/sessions/undo").status_code == 400

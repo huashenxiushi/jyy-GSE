@@ -614,13 +614,6 @@
       50% { opacity: 0.45; transform: scale(0.82); }
     }
 
-    .sb-item-count {
-      flex: 0 0 auto;
-      color: var(--muted-2);
-      font-size: 11px;
-      font-variant-numeric: tabular-nums;
-    }
-
     .sb-item-del {
       flex: 0 0 auto;
       width: 22px;
@@ -1088,7 +1081,10 @@
 
     .message { display: flex; margin-bottom: 16px; }
 
-    .message.user { justify-content: flex-end; }
+    .message.user {
+      flex-direction: column;
+      align-items: flex-end;
+    }
 
     .bubble {
       max-width: 100%;
@@ -1106,6 +1102,60 @@
       color: var(--user-bubble-fg);
       white-space: pre-wrap;
       line-height: 1.62;
+    }
+
+    .user-msg-footer {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      padding-right: 4px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1;
+      user-select: none;
+    }
+
+    .user-msg-time {
+      margin-right: 4px;
+      color: var(--muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.01em;
+    }
+
+    .user-msg-act {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .user-msg-act:hover:not(:disabled) {
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    .user-msg-act:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    .user-msg-act.copied {
+      color: var(--ok);
+    }
+
+    .user-msg-act svg {
+      width: 15px;
+      height: 15px;
     }
 
     .message.assistant .bubble { width: 100%; }
@@ -2350,14 +2400,6 @@
               <rect x="3" y="14" width="7" height="7" rx="1"></rect>
             </svg>
           </button>
-          <button id="clearBtn" class="tb-icon-btn danger" type="button" title="清空当前会话" aria-label="清空当前会话">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="3 6 5 6 21 6"></polyline>
-              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
-              <path d="M10 11v6"></path>
-              <path d="M14 11v6"></path>
-            </svg>
-          </button>
         </div>
       </header>
 
@@ -2642,7 +2684,6 @@
     const sendBtn = $("sendBtn");
     const sendIcon = $("sendIcon");
     const stopIcon = $("stopIcon");
-    const clearBtn = $("clearBtn");
     const providerSelect = $("providerSelect");
     const providerPicker = $("providerPicker");
     const providerTrigger = $("providerTrigger");
@@ -2909,9 +2950,22 @@
       });
     }
 
+    function syncUserMessageActions() {
+      const userMsgs = Array.from(messagesEl.querySelectorAll(".message.user"));
+      const lastIndex = userMsgs.length - 1;
+      userMsgs.forEach((msgEl, idx) => {
+        const undoAction = msgEl.querySelector(".user-undo-btn");
+        if (!undoAction) return;
+        const isLast = idx === lastIndex;
+        undoAction.hidden = !isLast;
+        undoAction.disabled = generating || !isLast;
+      });
+    }
+
     function syncEmptyState() {
       emptyStateEl.hidden = messagesEl.childElementCount > 0;
       rebuildOutlineMinimap();
+      syncUserMessageActions();
     }
 
     /* ---------- 会话目录条（Outline Minimap） ---------- */
@@ -3035,6 +3089,7 @@
       providerSelect.disabled = value;
       providerTrigger.disabled = value;
       quickTrigger.disabled = value;
+      syncUserMessageActions();
       updateSessionControls();
       if (value) {
         closeModeMenu();
@@ -3565,7 +3620,60 @@
       return card;
     }
 
-    function appendMessage(role, content, thinking, toolUses) {
+    function formatMessageTime(ts) {
+      if (typeof ts !== "number" || !isFinite(ts) || ts <= 0) return "";
+      const date = new Date(ts * 1000);
+      if (isNaN(date.getTime())) return "";
+      const hh = String(date.getHours()).padStart(2, "0");
+      const mm = String(date.getMinutes()).padStart(2, "0");
+      const diffMs = Date.now() - date.getTime();
+      const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+      if (diffMs >= -60000 && diffMs < sevenDaysMs) {
+        const weekdays = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+        return weekdays[date.getDay()] + hh + ":" + mm;
+      }
+      const month = String(date.getMonth() + 1).padStart(2, "0");
+      const day = String(date.getDate()).padStart(2, "0");
+      if (date.getFullYear() === new Date().getFullYear()) {
+        return month + "-" + day + " " + hh + ":" + mm;
+      }
+      return date.getFullYear() + "-" + month + "-" + day + " " + hh + ":" + mm;
+    }
+
+    async function undoLastTurn(triggerBtn) {
+      if (generating) {
+        showToast("正在生成回复，请先停止后再撤销", "info");
+        return;
+      }
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const data = await apiFetch("/api/sessions/undo", { method: "POST" });
+        streamState = null;
+        renderHistory(data.messages || [], data.message_timestamps || []);
+        if (!data.messages || data.messages.length === 0) {
+          resetSpeedCapsule();
+        }
+        applyContextUsage(data.context_tokens, data.context_window);
+        const restored = typeof data.user_message === "string" ? data.user_message : "";
+        inputEl.value = restored;
+        autoResizeInput();
+        updateSlashMenu();
+        inputEl.focus();
+        try {
+          inputEl.setSelectionRange(restored.length, restored.length);
+        } catch {
+          // 忽略不支持 selectionRange 的极端环境
+        }
+        refreshSessions().catch(() => {});
+        showToast("已撤销上一轮对话，原消息已回到输入框", "info");
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        syncUserMessageActions();
+      }
+    }
+
+    function appendMessage(role, content, thinking, toolUses, ts) {
       const wrapper = document.createElement("div");
       wrapper.className = "message " + role;
 
@@ -3603,16 +3711,73 @@
       }
 
       wrapper.appendChild(bubble);
+
+      if (role === "user") {
+        const footer = document.createElement("div");
+        footer.className = "user-msg-footer";
+
+        const timeText = formatMessageTime(ts);
+        if (timeText) {
+          const timeEl = document.createElement("span");
+          timeEl.className = "user-msg-time";
+          timeEl.textContent = timeText;
+          footer.appendChild(timeEl);
+        }
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "user-msg-act user-copy-btn";
+        copyBtn.title = "复制消息";
+        copyBtn.setAttribute("aria-label", "复制消息");
+        const copySvg =
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+        const checkSvg =
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+        copyBtn.innerHTML = copySvg;
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(content || "");
+            copyBtn.innerHTML = checkSvg;
+            copyBtn.classList.add("copied");
+            setTimeout(() => {
+              copyBtn.innerHTML = copySvg;
+              copyBtn.classList.remove("copied");
+            }, 1400);
+          } catch (_) {
+            showToast("复制失败，请手动选中复制");
+          }
+        });
+        footer.appendChild(copyBtn);
+
+        const undoAction = document.createElement("button");
+        undoAction.type = "button";
+        undoAction.className = "user-msg-act user-undo-btn";
+        undoAction.title = "撤销上一轮对话并回到输入框";
+        undoAction.setAttribute("aria-label", "撤销上一轮对话");
+        undoAction.hidden = true;
+        undoAction.innerHTML =
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"></path><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>';
+        undoAction.addEventListener("click", () => undoLastTurn(undoAction));
+        footer.appendChild(undoAction);
+
+        wrapper.appendChild(footer);
+      }
+
       messagesEl.appendChild(wrapper);
+      if (role === "user") {
+        syncUserMessageActions();
+      }
       return wrapper;
     }
 
-    function renderHistory(messages) {
+    function renderHistory(messages, timestamps) {
       messagesEl.innerHTML = "";
       streamState = null;
       const cards = new Map();
+      const tsList = Array.isArray(timestamps) ? timestamps : [];
 
-      (messages || []).forEach((message) => {
+      (messages || []).forEach((message, idx) => {
+        const msgTs = tsList[idx];
         if (
           message.role === "user" &&
           message.tool_results &&
@@ -3631,7 +3796,7 @@
             }
           });
           if (message.content) {
-            appendMessage("user", message.content, null, null);
+            appendMessage("user", message.content, null, null, msgTs);
           }
           return;
         }
@@ -3640,7 +3805,8 @@
           message.role,
           message.content,
           message.thinking,
-          message.tool_uses
+          message.tool_uses,
+          msgTs
         );
         if (message.role === "assistant" && message.tool_uses) {
           const cardEls = el.querySelectorAll(".tool-card");
@@ -4381,11 +4547,6 @@
       title.title = session.title || "";
       item.appendChild(title);
 
-      const count = document.createElement("span");
-      count.className = "sb-item-count";
-      count.textContent = String(session.message_count ?? 0);
-      item.appendChild(count);
-
       const actions = document.createElement("span");
       actions.className = "sb-item-actions";
 
@@ -4776,7 +4937,7 @@
         currentSessionId = data.session_id;
         streamState = null;
         resetSpeedCapsule();
-        renderHistory(data.messages || []);
+        renderHistory(data.messages || [], data.message_timestamps || []);
         setGenerating(Boolean(data.running));
         if (data.running) {
           (data.active_events || []).forEach(handleEvent);
@@ -4862,7 +5023,7 @@
       currentMode = state.mode || "default";
       updateModeSelect();
       currentSessionId = state.session_id;
-      renderHistory(state.messages || []);
+      renderHistory(state.messages || [], state.message_timestamps || []);
       setGenerating(Boolean(state.running));
       applyContextUsage(state.context_tokens, state.context_window);
       if (state.last_speed && Number(state.last_speed.tokens_per_sec) > 0) {
@@ -4902,7 +5063,7 @@
       }
 
       socket.send(JSON.stringify({ type: "chat", content: content }));
-      appendMessage("user", content);
+      appendMessage("user", content, null, null, Date.now() / 1000);
       inputEl.value = "";
       autoResizeInput();
       closeSlashMenu();
@@ -5798,20 +5959,6 @@
     updateModeSelect();
     syncEmptyState();
 
-    clearBtn.addEventListener("click", async () => {
-      try {
-        await apiFetch("/api/clear", { method: "POST" });
-        messagesEl.innerHTML = "";
-        streamState = null;
-        resetSpeedCapsule();
-        syncEmptyState();
-        refreshSessions().catch(() => {});
-        refreshContextUsage().catch(() => {});
-      } catch (error) {
-        showToast(error.message);
-      }
-    });
-
     compactBtn.addEventListener("click", async () => {
       closeQuickMenu();
       if (generating) {
@@ -5826,7 +5973,7 @@
           body: JSON.stringify({ focus: "" }),
         });
         if (data.status === "compacted") {
-          renderHistory(data.messages || []);
+          renderHistory(data.messages || [], data.message_timestamps || []);
           appendCompactDivider(data.message);
           showToast(data.message || "上下文已压缩", "info");
           await refreshContextUsage();

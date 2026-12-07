@@ -231,10 +231,18 @@ class Session:
 
     def load_messages(self) -> list[Message]:
         """从最后一条 compact_boundary 展开；无边界时行为与原来完全一致。"""
+        return [message for message, _ in self.load_messages_with_timestamps()]
+
+    def load_timestamps(self) -> list[float | None]:
+        """返回与 load_messages() 一一对应的消息 Unix 时间戳列表。"""
+        return [ts for _, ts in self.load_messages_with_timestamps()]
+
+    def load_messages_with_timestamps(self) -> list[tuple[Message, float | None]]:
+        """从最后一条 compact_boundary 展开消息及其原始记录时间戳。"""
         if not self.path.is_file():
             return []
 
-        entries: list[tuple[int, Message]] = []
+        entries: list[tuple[int, Message, float]] = []
         boundary_index = -1
         boundary: tuple[str, str, tuple[Message, ...]] | None = None
 
@@ -250,10 +258,10 @@ class Session:
                 continue
             parsed = record_to_message(line)
             if parsed is not None:
-                entries.append((index, parsed[0]))
+                entries.append((index, parsed[0], parsed[1]))
 
         if boundary is None:
-            return [message for _, message in entries]
+            return [(message, ts) for _, message, ts in entries]
 
         summary, summary_content, keep = boundary
         if not summary_content:
@@ -261,13 +269,15 @@ class Session:
                 "本次会话延续自之前的对话，因上下文空间不足进行了压缩。"
                 "以下是早期对话的摘要：\n\n" + summary
             )
-        rebuilt = [Message(role="user", content=summary_content)]
+        rebuilt: list[tuple[Message, float | None]] = [
+            (Message(role="user", content=summary_content), None)
+        ]
         if keep and keep[0].role == "user":
-            rebuilt.append(Message(role="assistant", content=COMPACT_BRIDGE_ACK))
-        rebuilt.extend(keep)
+            rebuilt.append((Message(role="assistant", content=COMPACT_BRIDGE_ACK), None))
+        rebuilt.extend((message, None) for message in keep)
         rebuilt.extend(
-            message
-            for index, message in entries
+            (message, ts)
+            for index, message, ts in entries
             if index > boundary_index
         )
         return rebuilt
@@ -287,6 +297,33 @@ class Session:
             self.path.write_text(content, encoding="utf-8")
             return True
         return False
+
+    def pop_last_turn(self) -> str | None:
+        """整轮移除最后一条普通用户消息及其后的所有记录，保护 compact_boundary 不越界。"""
+        if not self.path.is_file():
+            return None
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        last_boundary_index = -1
+        for index, line in enumerate(lines):
+            if line.strip() and _parse_compact_boundary(line) is not None:
+                last_boundary_index = index
+
+        for index in range(len(lines) - 1, last_boundary_index, -1):
+            line = lines[index]
+            if not line.strip():
+                continue
+            parsed = record_to_message(line)
+            if parsed is None:
+                continue
+            message, _ = parsed
+            if message.role == "user" and not message.tool_results:
+                remaining = lines[:index]
+                content = "\n".join(remaining)
+                if content:
+                    content += "\n"
+                self.path.write_text(content, encoding="utf-8")
+                return message.content
+        return None
 
     def clear(self) -> None:
         if self.path.exists():

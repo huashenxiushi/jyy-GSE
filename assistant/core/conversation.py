@@ -111,6 +111,16 @@ class ConversationManager:
         del self._messages[max(0, count) :]
         self._reset_anchor_if_stale()
 
+    def pop_last_turn(self) -> str | None:
+        """整轮撤销最后一条普通用户消息及其后的工具调用与助手回复，返回该用户消息文本。"""
+        for index in range(len(self._messages) - 1, -1, -1):
+            message = self._messages[index]
+            if message.role == "user" and not message.tool_results:
+                del self._messages[index:]
+                self._reset_anchor_if_stale()
+                return message.content
+        return None
+
     def get_messages(self) -> list[Message]:
         return list(self._messages)
 

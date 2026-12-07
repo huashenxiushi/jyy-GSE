@@ -298,3 +298,49 @@ def test_session_meta_pin_assign_and_delete_cleanup(tmp_path):
     assert manager.delete_session(session.session_id) is True
     meta_raw = json.loads((tmp_path / "sessions" / "_meta.json").read_text(encoding="utf-8"))
     assert session.session_id not in meta_raw["sessions"]
+
+
+def test_pop_last_turn_handles_tools_and_compact_boundary(tmp_path):
+    manager = make_manager(tmp_path)
+    session = manager.create_session()
+    conversation = ConversationManager()
+
+    # 第 1 轮普通对话
+    u1 = conversation.add_user_message("第一问")
+    a1 = conversation.add_assistant_message("第一答")
+    # 第 2 轮含工具调用的多步对话
+    u2 = conversation.add_user_message("第二问")
+    a2_tool = conversation.add_assistant_message(
+        "",
+        tool_uses=[ToolUseBlock("t1", "read_file", {"file_path": "a.txt"})],
+    )
+    tr2 = conversation.add_tool_results_message(
+        [ToolResultBlock("t1", "read_file", "内容", is_error=False)]
+    )
+    a2_final = conversation.add_assistant_message("第二答")
+
+    for msg in (u1, a1, u2, a2_tool, tr2, a2_final):
+        session.append_message(msg)
+
+    # 内存与磁盘都应整轮弹出第 2 轮（含 tool_use 和 tool_result）
+    assert conversation.pop_last_turn() == "第二问"
+    assert [m.content for m in conversation.get_messages()] == ["第一问", "第一答"]
+
+    assert session.pop_last_turn() == "第二问"
+    assert [m.content for m in session.load_messages()] == ["第一问", "第一答"]
+
+    # 再撤第 1 轮后变空，继续撤返回 None
+    assert session.pop_last_turn() == "第一问"
+    assert session.load_messages() == []
+    assert session.pop_last_turn() is None
+
+    # 压缩边界保护：可撤销边界之后的新轮次，但不越过边界破坏摘要
+    session.append_compact_boundary("早期摘要", [], "摘要正文")
+    session.append_message(Message(role="user", content="压缩后提问"))
+    session.append_message(Message(role="assistant", content="压缩后回答"))
+
+    assert session.pop_last_turn() == "压缩后提问"
+    assert session.pop_last_turn() is None
+    loaded = session.load_messages()
+    assert len(loaded) == 1
+    assert loaded[0].content == "摘要正文"

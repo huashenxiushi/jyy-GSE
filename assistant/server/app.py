@@ -1239,6 +1239,7 @@ def create_app(
             "context_tokens": app.state.conversation.current_tokens(),
             "context_window": app.state.current_provider.context_window,
             "messages": app.state.conversation.to_public_history(),
+            "message_timestamps": app.state.current_session.load_timestamps(),
             "active_events": list(app.state.active_events),
             "pending_approvals": [
                 pending.public()
@@ -1265,6 +1266,7 @@ def create_app(
             "after_tokens": result.after_tokens,
             "message": result.message,
             "messages": app.state.conversation.to_public_history(),
+            "message_timestamps": app.state.current_session.load_timestamps(),
         }
 
     @app.post("/api/command")
@@ -1460,6 +1462,39 @@ def create_app(
             "project_id": (project_id or "").strip() or None,
         }
 
+    @app.post("/api/sessions/undo")
+    async def undo_last_turn() -> dict[str, Any]:
+        if _is_generating(app) or bool(getattr(app.state, "running_command", False)):
+            raise HTTPException(
+                status_code=409,
+                detail="正在生成回复或执行命令，请先停止后再撤销",
+            )
+        restored = app.state.current_session.pop_last_turn()
+        if restored is None:
+            detail = (
+                "压缩后的历史摘要不支持继续撤销"
+                if app.state.conversation.message_count > 0
+                else "当前会话没有可撤销的对话"
+            )
+            raise HTTPException(status_code=400, detail=detail)
+
+        app.state.conversation.replace_history(
+            app.state.current_session.load_messages()
+        )
+        app.state.active_events = []
+        if app.state.conversation.message_count == 0:
+            app.state.last_speed = None
+
+        return {
+            "undone": True,
+            "session_id": app.state.current_session.session_id,
+            "user_message": restored,
+            "messages": app.state.conversation.to_public_history(),
+            "message_timestamps": app.state.current_session.load_timestamps(),
+            "context_tokens": app.state.conversation.current_tokens(),
+            "context_window": app.state.current_provider.context_window,
+        }
+
     @app.patch("/api/sessions/{session_id}")
     async def update_session(
         session_id: str,
@@ -1527,6 +1562,7 @@ def create_app(
             "running": _is_generating(app),
             "running_sessions": _running_session_ids(),
             "messages": app.state.conversation.to_public_history(),
+            "message_timestamps": app.state.current_session.load_timestamps(),
             "active_events": list(app.state.active_events),
             "pending_approvals": [
                 pending.public()
@@ -1550,6 +1586,7 @@ def create_app(
             "running": is_running,
             "running_sessions": _running_session_ids(),
             "messages": app.state.conversation.to_public_history(),
+            "message_timestamps": app.state.current_session.load_timestamps(),
             "active_events": list(app.state.active_events),
             "pending_approvals": [
                 pending.public()
