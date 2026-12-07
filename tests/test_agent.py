@@ -19,9 +19,12 @@ from assistant.core.agent import (
 )
 from assistant.core.client import LLMClient
 from assistant.core.config import ProviderConfig
+from assistant.core.context import RecoveryState
 from assistant.core.conversation import ConversationManager
 from assistant.core.events import (
+    AgentCompactNotification,
     AgentError,
+    AgentHookNotification,
     AgentLoopComplete,
     AgentPermissionRequest,
     AgentTextDelta,
@@ -36,6 +39,7 @@ from assistant.core.events import (
     ToolCallComplete,
     ToolCallStart,
 )
+from assistant.core.hooks import HookEngine, load_hooks
 from assistant.core.permissions.checker import create_default_checker
 from assistant.core.permissions.modes import PermissionMode
 from assistant.core.prompts import (
@@ -45,6 +49,7 @@ from assistant.core.prompts import (
 from assistant.core.memory.store import MemoryStore
 from assistant.core.skills.loader import SkillLoader
 from assistant.core.tools.base import Tool, ToolResult
+from assistant.core.tools.load_skill import LoadSkillTool
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 
 
@@ -853,3 +858,514 @@ async def test_plan_mode_keeps_message_zero_stable_across_turns(tmp_path):
         assert last["role"] == "tool"
         assert PLAN_MODE_CONCISE_REMINDER in last["content"]
         assert "<system-reminder>" in last["content"]
+
+
+# ---------------------------------------------------------------------------
+# Step 9A：动态 Skill 白名单与 Hook 生命周期
+# ---------------------------------------------------------------------------
+
+
+def _write_skill(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+async def test_active_skill_whitelist_narrows_next_round_and_blocks(tmp_path):
+    user_dir = tmp_path / "user-skills"
+    _write_skill(
+        user_dir / "demo-skill.md",
+        "---\n"
+        "name: demo-skill\n"
+        "description: 演示白名单技能\n"
+        "allowed_tools: [read_file]\n"
+        "---\n\n请读取文件。\n",
+    )
+    loader = SkillLoader(
+        tmp_path,
+        user_skills_dir=user_dir,
+        project_skills_dir=tmp_path / "project-skills",
+    )
+    registry = create_default_registry(tmp_path)
+    active_skills: dict[str, str] = {}
+    active_skill_tools: dict[str, tuple[str, ...]] = {}
+
+    def on_activate_skill(skill, rendered: str) -> None:
+        active_skills[skill.name] = rendered
+        active_skill_tools[skill.name] = skill.allowed_tools
+
+    registry.register(
+        LoadSkillTool(
+            loader,
+            work_dir=tmp_path,
+            on_activate_skill=on_activate_skill,
+        )
+    )
+
+    responses = [
+        [
+            ToolCallComplete(
+                "call_load",
+                "load_skill",
+                {"name": "demo-skill"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [
+            ToolCallComplete(
+                "call_write",
+                "write_file",
+                {"file_path": "blocked.txt", "content": "bad"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已改用只读方案"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation("加载技能并写文件")
+    agent = Agent(
+        client,
+        registry,
+        "openai",
+        skill_loader=loader,
+        active_skills=active_skills,
+        active_skill_tools=active_skill_tools,
+    )
+
+    events = await collect_events(agent, conversation)
+
+    first_round_tools = {
+        schema["function"]["name"] for schema in client.tools_passed[0] or []
+    }
+    second_round_tools = {
+        schema["function"]["name"] for schema in client.tools_passed[1] or []
+    }
+    assert first_round_tools == {
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_shell",
+        "glob",
+        "grep",
+        "load_skill",
+    }
+    assert second_round_tools == {"read_file", "load_skill"}
+
+    results = [event for event in events if isinstance(event, AgentToolResult)]
+    assert len(results) == 2
+    assert results[1].is_error is True
+    assert "not allowed by active skill whitelist" in results[1].output
+    assert not (tmp_path / "blocked.txt").exists()
+    assert isinstance(events[-1], AgentLoopComplete)
+    assert events[-1].stop_reason == "completed"
+
+
+async def test_agent_emits_hook_lifecycle_notifications(tmp_path):
+    hooks = load_hooks(
+        [
+            {
+                "id": "turn-start",
+                "event": "turn_start",
+                "action": {"type": "prompt", "message": "TURN_START"},
+            },
+            {
+                "id": "pre-send",
+                "event": "pre_send",
+                "action": {"type": "prompt", "message": "PRE_SEND"},
+            },
+            {
+                "id": "post-receive",
+                "event": "post_receive",
+                "action": {"type": "prompt", "message": "POST_RECEIVE"},
+            },
+            {
+                "id": "turn-end",
+                "event": "turn_end",
+                "action": {"type": "prompt", "message": "TURN_END"},
+            },
+        ]
+    )
+    client = ScriptedClient(
+        make_provider(),
+        [[TextDelta(text="答复"), StreamEnd()]],
+    )
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        hook_engine=HookEngine(hooks),
+    )
+
+    events = await collect_events(agent, make_conversation("你好"))
+
+    hook_events = [
+        event for event in events if isinstance(event, AgentHookNotification)
+    ]
+    assert [event.hook_id for event in hook_events] == [
+        "turn-start",
+        "pre-send",
+        "post-receive",
+        "turn-end",
+    ]
+    assert all(event.success for event in hook_events)
+
+    first_request = client.calls[0]
+    assert "Hook Reminders" in first_request[0]["content"]
+    assert "TURN_START" in first_request[0]["content"]
+    assert "PRE_SEND" in first_request[0]["content"]
+
+
+async def test_agent_pre_tool_reject_feeds_error_and_continues(tmp_path):
+    hooks = load_hooks(
+        [
+            {
+                "id": "block-shell",
+                "event": "pre_tool_use",
+                "if": 'tool == "run_shell"',
+                "reject": True,
+                "action": {"type": "prompt", "message": "命令被拦截"},
+            }
+        ]
+    )
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "run_shell",
+                {"command": "echo hello"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="改用只读工具"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        hook_engine=HookEngine(hooks),
+    )
+
+    events = await collect_events(agent, make_conversation("执行命令"))
+
+    result = next(event for event in events if isinstance(event, AgentToolResult))
+    assert result.is_error is True
+    assert "Hook rejected (block-shell)" in result.output
+    assert "命令被拦截" in result.output
+
+    hook_events = [
+        event for event in events if isinstance(event, AgentHookNotification)
+    ]
+    assert len(hook_events) == 1
+    assert hook_events[0].event == "pre_tool_use"
+    assert hook_events[0].rejected is True
+
+    assert isinstance(events[-1], AgentLoopComplete)
+    assert events[-1].stop_reason == "completed"
+
+
+async def test_agent_concurrent_tools_all_receive_hooks(tmp_path):
+    (tmp_path / "a.txt").write_text("A", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("B", encoding="utf-8")
+    hooks = load_hooks(
+        [
+            {
+                "id": "pre",
+                "event": "pre_tool_use",
+                "action": {"type": "prompt", "message": "pre-$TOOL_NAME"},
+            },
+            {
+                "id": "post",
+                "event": "post_tool_use",
+                "action": {"type": "prompt", "message": "post-$TOOL_NAME"},
+            },
+        ]
+    )
+    responses = [
+        [
+            ToolCallComplete("call_a", "read_file", {"file_path": "a.txt"}),
+            ToolCallComplete("call_b", "read_file", {"file_path": "b.txt"}),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="读完"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        hook_engine=HookEngine(hooks),
+    )
+
+    events = await collect_events(agent, make_conversation("并行读文件"))
+
+    hook_events = [
+        event for event in events if isinstance(event, AgentHookNotification)
+    ]
+    pre_events = [event for event in hook_events if event.event == "pre_tool_use"]
+    post_events = [event for event in hook_events if event.event == "post_tool_use"]
+    assert len(pre_events) == 2
+    assert len(post_events) == 2
+    assert all("pre-read_file" in event.output for event in pre_events)
+    assert all("post-read_file" in event.output for event in post_events)
+
+    results = [event for event in events if isinstance(event, AgentToolResult)]
+    assert [event.tool_id for event in results] == ["call_a", "call_b"]
+    assert all(event.is_error is False for event in results)
+
+
+async def test_agent_post_tool_only_hooks_fire_after_concurrent_gather(tmp_path):
+    (tmp_path / "a.txt").write_text("A", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("B", encoding="utf-8")
+    hooks = load_hooks(
+        [
+            {
+                "id": "post-only",
+                "event": "post_tool_use",
+                "action": {"type": "prompt", "message": "post-$TOOL_NAME"},
+            }
+        ]
+    )
+    responses = [
+        [
+            ToolCallComplete("call_a", "read_file", {"file_path": "a.txt"}),
+            ToolCallComplete("call_b", "read_file", {"file_path": "b.txt"}),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="完成"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        hook_engine=HookEngine(hooks),
+    )
+
+    events = await collect_events(agent, make_conversation("并行读文件"))
+
+    post_events = [
+        event
+        for event in events
+        if isinstance(event, AgentHookNotification)
+        and event.event == "post_tool_use"
+    ]
+    assert len(post_events) == 2
+
+
+async def test_agent_permission_request_hook_notification(tmp_path):
+    hooks = load_hooks(
+        [
+            {
+                "id": "perm-note",
+                "event": "permission_request",
+                "action": {"type": "prompt", "message": "需要审批"},
+            }
+        ]
+    )
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "write_file",
+                {"file_path": "hello.txt", "content": "hello"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="已写入"), StreamEnd()],
+    ]
+    agent, _client, _checker = _make_permission_agent(tmp_path, responses)
+    agent.hook_engine = HookEngine(hooks)
+    conversation = make_conversation("创建文件")
+
+    events = await _run_with_decisions(
+        agent,
+        conversation,
+        [ApprovalDecision(action="allow_once")],
+    )
+
+    permission_notes = [
+        event
+        for event in events
+        if isinstance(event, AgentHookNotification)
+        and event.event == "permission_request"
+    ]
+    assert len(permission_notes) == 1
+    assert permission_notes[0].hook_id == "perm-note"
+
+
+async def test_turn_end_fires_after_tool_results_in_order(tmp_path):
+    (tmp_path / "a.txt").write_text("A", encoding="utf-8")
+    hooks = load_hooks(
+        [
+            {
+                "id": "pre",
+                "event": "pre_tool_use",
+                "action": {"type": "prompt", "message": "pre"},
+            },
+            {
+                "id": "post",
+                "event": "post_tool_use",
+                "action": {"type": "prompt", "message": "post"},
+            },
+            {
+                "id": "turn-end",
+                "event": "turn_end",
+                "action": {"type": "prompt", "message": "end"},
+            },
+        ]
+    )
+    responses = [
+        [
+            ToolCallComplete("call_1", "read_file", {"file_path": "a.txt"}),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="完成"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    conversation = make_conversation("读文件")
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        hook_engine=HookEngine(hooks),
+    )
+
+    events = []
+    first_turn_end_checked = False
+    async for event in agent.run(conversation):
+        events.append(event)
+        if (
+            isinstance(event, AgentHookNotification)
+            and event.event == "turn_end"
+            and not first_turn_end_checked
+        ):
+            first_turn_end_checked = True
+            assert any(
+                message.tool_results
+                for message in conversation.get_messages()
+            ), "turn_end 必须在工具结果写入历史之后触发"
+
+    hook_events = [
+        (event.hook_id, event.event)
+        for event in events
+        if isinstance(event, AgentHookNotification)
+    ]
+    assert hook_events[:3] == [
+        ("pre", "pre_tool_use"),
+        ("post", "post_tool_use"),
+        ("turn-end", "turn_end"),
+    ]
+
+
+async def test_parse_error_skips_tool_hooks(tmp_path):
+    hooks = load_hooks(
+        [
+            {
+                "id": "pre",
+                "event": "pre_tool_use",
+                "action": {"type": "prompt", "message": "pre"},
+            },
+            {
+                "id": "post",
+                "event": "post_tool_use",
+                "action": {"type": "prompt", "message": "post"},
+            },
+        ]
+    )
+    responses = [
+        [
+            ToolCallComplete(
+                "bad",
+                "read_file",
+                {},
+                parse_error="bad json",
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="完成"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        hook_engine=HookEngine(hooks),
+    )
+
+    events = await collect_events(agent, make_conversation("坏参数"))
+
+    assert not [
+        event
+        for event in events
+        if isinstance(event, AgentHookNotification)
+        and event.event in ("pre_tool_use", "post_tool_use")
+    ]
+
+
+def test_record_recovery_only_for_active_skills(tmp_path):
+    recovery = RecoveryState()
+    agent = Agent(
+        ScriptedClient(make_provider(), []),
+        create_default_registry(tmp_path),
+        "openai",
+        enable_context_compression=True,
+        recovery_state=recovery,
+    )
+    call = ToolCallComplete(
+        "call_1",
+        "load_skill",
+        {"name": "fork-skill"},
+    )
+    result = ToolResult(output="FORK_SOP")
+
+    agent._record_recovery(call, result, {"name": "fork-skill"})
+    assert recovery.snapshot_skills() == []
+
+    agent.active_skills["inline-skill"] = "INLINE_SOP"
+    inline_call = ToolCallComplete(
+        "call_2",
+        "load_skill",
+        {"name": "inline-skill"},
+    )
+    agent._record_recovery(inline_call, result, {"name": "inline-skill"})
+
+    records = recovery.snapshot_skills()
+    assert len(records) == 1
+    assert records[0].name == "inline-skill"
+    assert records[0].body == "INLINE_SOP"
+
+
+async def test_manual_compact_triggers_compact_hook(tmp_path):
+    hooks = load_hooks(
+        [
+            {
+                "id": "compact-note",
+                "event": "compact",
+                "action": {"type": "prompt", "message": "COMPACTED"},
+            }
+        ]
+    )
+    client = ScriptedClient(
+        make_provider(),
+        [[TextDelta(text="<summary>压缩摘要</summary>"), StreamEnd()]],
+    )
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        hook_engine=HookEngine(hooks),
+        sessions_dir=tmp_path,
+        session_id="manual-compact",
+    )
+    conversation = ConversationManager()
+    for index in range(3):
+        conversation.add_user_message(f"u{index}")
+        conversation.add_assistant_message(f"a{index}")
+    conversation.add_user_message("latest")
+
+    notification = await agent.manual_compact(conversation)
+
+    assert isinstance(notification, AgentCompactNotification)
+    hook_events = agent._drain_hook_events()
+    assert [event.hook_id for event in hook_events] == ["compact-note"]
+    assert agent.hook_engine.consume_prompt_messages() == ["COMPACTED"]

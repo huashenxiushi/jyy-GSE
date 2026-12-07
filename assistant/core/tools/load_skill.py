@@ -1,15 +1,19 @@
-"""load_skill 内置工具：按需热加载 Skill 完整 SOP。"""
+"""load_skill 内置工具：按需热加载 Skill 完整 SOP（支持 fork 隔离执行）。"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
 from assistant.core.skills.loader import SkillLoader
-from assistant.core.skills.parser import substitute_arguments
+from assistant.core.skills.parser import SkillDef, substitute_arguments
 from assistant.core.tools.base import Tool, ToolResult
+
+if TYPE_CHECKING:
+    from assistant.core.conversation import ConversationManager
+    from assistant.core.skills.executor import SkillExecutor
 
 
 class LoadSkillParams(BaseModel):
@@ -32,10 +36,18 @@ class LoadSkillTool(Tool):
         skill_loader: SkillLoader,
         on_activate: Callable[[str, str], None] | None = None,
         work_dir=None,
+        on_activate_skill: Callable[[SkillDef, str], None] | None = None,
+        skill_executor: "SkillExecutor | None" = None,
+        conversation_getter: (
+            Callable[[], "ConversationManager | None"] | None
+        ) = None,
     ) -> None:
         super().__init__(work_dir)
         self.skill_loader = skill_loader
         self.on_activate = on_activate
+        self.on_activate_skill = on_activate_skill
+        self.skill_executor = skill_executor
+        self.conversation_getter = conversation_getter
 
     async def execute(self, params: BaseModel) -> ToolResult:
         params = cast(LoadSkillParams, params)
@@ -52,7 +64,28 @@ class LoadSkillTool(Tool):
                 is_error=True,
             )
 
+        if skill.mode == "fork" and self.skill_executor is not None:
+            conversation = (
+                self.conversation_getter()
+                if self.conversation_getter is not None
+                else None
+            )
+            result = await self.skill_executor.execute_fork(
+                skill,
+                params.arguments,
+                conversation=conversation,
+            )
+            return ToolResult(
+                output=(
+                    f"[Skill '{skill.name}' fork result]\n\n"
+                    f"{result.output}"
+                ),
+                is_error=result.is_error,
+            )
+
         rendered = substitute_arguments(skill.prompt_body, params.arguments)
+        if self.on_activate_skill is not None:
+            self.on_activate_skill(skill, rendered)
         if self.on_activate is not None:
             self.on_activate(skill.name, rendered)
 

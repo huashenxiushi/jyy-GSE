@@ -32,6 +32,7 @@ from assistant.core.events import (
     AgentCompactNotification,
     AgentError,
     AgentEvent,
+    AgentHookNotification,
     AgentLoopComplete,
     AgentPermissionRequest,
     AgentTextDelta,
@@ -50,6 +51,9 @@ from assistant.core.events import (
     ToolCallDelta,
     ToolCallStart,
 )
+from assistant.core.hooks.engine import HookEngine
+from assistant.core.hooks.events import LifecycleEvent
+from assistant.core.hooks.models import HookContext
 from assistant.core.memory.store import MemoryStore
 from assistant.core.permissions.checker import PermissionChecker
 from assistant.core.permissions.modes import PermissionMode
@@ -64,6 +68,7 @@ from assistant.core.prompts import (
 )
 from assistant.core.session import DEFAULT_SESSIONS_DIR
 from assistant.core.skills.loader import SkillLoader
+from assistant.core.skills.parser import SYSTEM_EXEMPT_TOOLS
 from assistant.core.tools.base import ToolResult
 from assistant.core.tools.registry import ToolRegistry
 
@@ -215,6 +220,8 @@ class Agent:
         enable_context_compression: bool = False,
         compact_breaker: CompactCircuitBreaker | None = None,
         recovery_state: RecoveryState | None = None,
+        active_skill_tools: dict[str, tuple[str, ...]] | None = None,
+        hook_engine: HookEngine | None = None,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -236,6 +243,12 @@ class Agent:
         self.enable_context_compression = enable_context_compression
         self.compact_breaker = compact_breaker or CompactCircuitBreaker()
         self.recovery_state = recovery_state or RecoveryState()
+        self.active_skill_tools = (
+            active_skill_tools
+            if active_skill_tools is not None
+            else {}
+        )
+        self.hook_engine = hook_engine
 
     def _notify(self, message: Message) -> None:
         if self.on_message is not None:
@@ -360,23 +373,140 @@ class Agent:
 
         return [*messages, {"role": "user", "content": reminder}]
 
-    def _active_schemas(self, mode: AgentMode) -> list[dict[str, Any]]:
-        schemas = self.registry.get_schemas(self.protocol)
-        if mode != "plan":
-            return schemas
+    def _effective_tool_whitelist(self) -> set[str] | None:
+        """已激活 Skill 白名单交集；系统级 load_skill 永远豁免保留。"""
+        whitelists: list[set[str]] = []
+        for name in self.active_skills:
+            tools: tuple[str, ...] | None = None
+            if name in self.active_skill_tools:
+                # 空元组也要走缓存命中判断，避免每轮重复读盘。
+                tools = self.active_skill_tools[name]
+            elif self.skill_loader is not None:
+                skill = self.skill_loader.get(name)
+                if skill is not None:
+                    tools = skill.allowed_tools
+            if tools:
+                whitelists.append(set(tools))
 
-        read_only_names = {
-            tool.name
-            for tool in self.registry.list_tools()
-            if tool.is_read_only and not tool.should_defer
-        }
+        if not whitelists:
+            return None
+        allowed = set.intersection(*whitelists)
+        allowed |= SYSTEM_EXEMPT_TOOLS
+        return allowed
+
+    def _active_schemas(self, mode: AgentMode) -> list[dict[str, Any]]:
+        """按 plan 模式与已激活 Skill 白名单双重过滤可用工具。"""
+        schemas = self.registry.get_schemas(self.protocol)
+
+        allowed_names: set[str] | None = None
+        if mode == "plan":
+            allowed_names = {
+                tool.name
+                for tool in self.registry.list_tools()
+                if tool.is_read_only and not tool.should_defer
+            }
+
+        whitelist = self._effective_tool_whitelist()
+        if whitelist is not None:
+            allowed_names = (
+                whitelist
+                if allowed_names is None
+                else allowed_names & whitelist
+            )
+
+        if allowed_names is None:
+            return schemas
         if self.protocol == "openai":
             return [
                 schema
                 for schema in schemas
-                if schema["function"]["name"] in read_only_names
+                if schema["function"]["name"] in allowed_names
             ]
-        return [schema for schema in schemas if schema["name"] in read_only_names]
+        return [
+            schema
+            for schema in schemas
+            if schema["name"] in allowed_names
+        ]
+
+    # ------------------------------------------------------------------
+    # Hook 生命周期（Step 9A）
+    # ------------------------------------------------------------------
+
+    def _drain_hook_events(self) -> list[AgentHookNotification]:
+        if self.hook_engine is None:
+            return []
+        return [
+            AgentHookNotification(
+                hook_id=notification.hook_id,
+                event=notification.event,
+                output=notification.output,
+                success=notification.success,
+                rejected=notification.rejected,
+            )
+            for notification in self.hook_engine.drain_notifications()
+        ]
+
+    def _latest_user_text(self, conversation: ConversationManager) -> str:
+        for message in reversed(conversation.get_messages()):
+            if message.role == "user" and message.content.strip():
+                return message.content
+        return ""
+
+    def _hook_context(
+        self,
+        event: LifecycleEvent,
+        *,
+        tool_name: str = "",
+        tool_args: dict[str, Any] | None = None,
+        message: str = "",
+        error: str = "",
+    ) -> HookContext:
+        return HookContext(
+            event_name=event.value,
+            tool_name=tool_name,
+            tool_args=dict(tool_args or {}),
+            message=message,
+            error=error,
+            work_dir=self._effective_work_dir(),
+        )
+
+    async def _run_pre_tool_hook(
+        self,
+        call: ToolCallComplete,
+    ) -> ToolResult | None:
+        if self.hook_engine is None:
+            return None
+        error, _notifications = await self.hook_engine.run_pre_tool_hooks(
+            self._hook_context(
+                LifecycleEvent.PRE_TOOL_USE,
+                tool_name=call.tool_name,
+                tool_args=call.arguments,
+            )
+        )
+        if error is None:
+            return None
+        return ToolResult(
+            output=f"Hook rejected ({error.hook_id}): {error.reason}",
+            is_error=True,
+        )
+
+    async def _run_post_tool_hook(
+        self,
+        call: ToolCallComplete,
+        result: ToolResult,
+    ) -> None:
+        if self.hook_engine is None:
+            return
+        await self.hook_engine.run_hooks(
+            LifecycleEvent.POST_TOOL_USE.value,
+            self._hook_context(
+                LifecycleEvent.POST_TOOL_USE,
+                tool_name=call.tool_name,
+                tool_args=call.arguments,
+                message=result.output,
+                error=result.output if result.is_error else "",
+            ),
+        )
 
     # ------------------------------------------------------------------
     # 上下文压缩（Step 8）
@@ -439,8 +569,16 @@ class Agent:
 
         if call.tool_name == "load_skill":
             name = arguments.get("name")
-            if isinstance(name, str) and name:
-                self.recovery_state.record_skill_invocation(name, result.output)
+            if (
+                isinstance(name, str)
+                and name
+                and name in self.active_skills
+            ):
+                # 仅记录真正激活进主上下文的 Skill；fork 隔离执行绝不复活。
+                self.recovery_state.record_skill_invocation(
+                    name,
+                    self.active_skills[name],
+                )
 
     def _prepare_tool_results(
         self,
@@ -514,7 +652,19 @@ class Agent:
             )
         else:
             tool = self.registry.get(call.tool_name)
-            if mode == "plan" and tool is not None and not tool.is_read_only:
+            whitelist = self._effective_tool_whitelist()
+            if (
+                whitelist is not None
+                and call.tool_name not in whitelist
+            ):
+                result = ToolResult(
+                    output=(
+                        f"Error: tool '{call.tool_name}' is not allowed "
+                        "by active skill whitelist"
+                    ),
+                    is_error=True,
+                )
+            elif mode == "plan" and tool is not None and not tool.is_read_only:
                 result = ToolResult(
                     output=(
                         f"Error: tool '{call.tool_name}' is not allowed in plan mode"
@@ -557,6 +707,16 @@ class Agent:
             return
 
         if decision.effect == "ask":
+            if self.hook_engine is not None:
+                await self.hook_engine.run_hooks(
+                    LifecycleEvent.PERMISSION_REQUEST.value,
+                    self._hook_context(
+                        LifecycleEvent.PERMISSION_REQUEST,
+                        tool_name=call.tool_name,
+                        tool_args=call.arguments,
+                        message=decision.reason,
+                    ),
+                )
             future: asyncio.Future[ApprovalDecision] = (
                 asyncio.get_running_loop().create_future()
             )
@@ -654,7 +814,6 @@ class Agent:
                     if system_prompt
                     else PLAN_MODE_PROMPT
                 )
-        active_schemas = self._active_schemas(effective_mode)
 
         stable_reminder = ""
         initial_memory_prompt = ""
@@ -701,6 +860,17 @@ class Agent:
 
             turn += 1
 
+            if self.hook_engine is not None:
+                await self.hook_engine.run_hooks(
+                    LifecycleEvent.TURN_START.value,
+                    self._hook_context(LifecycleEvent.TURN_START),
+                )
+                for note in self._drain_hook_events():
+                    yield note
+
+            # 每轮动态重算：已激活 Skill 的白名单可能在工具执行后变化。
+            active_schemas = self._active_schemas(effective_mode)
+
             if self.enable_context_compression:
                 compact_result = await auto_compact(
                     conversation,
@@ -725,11 +895,37 @@ class Agent:
                         ),
                         boundary=compact_result.boundary,
                     )
+                    if self.hook_engine is not None:
+                        await self.hook_engine.run_hooks(
+                            LifecycleEvent.COMPACT.value,
+                            self._hook_context(
+                                LifecycleEvent.COMPACT,
+                                message=(
+                                    f"{compact_result.before_tokens} -> "
+                                    f"{compact_result.after_tokens}"
+                                ),
+                            ),
+                        )
+                        for note in self._drain_hook_events():
+                            yield note
                 elif isinstance(compact_result, str):
                     # 熔断只跳过压缩，不阻断本轮正常对话。
                     yield AgentError(message=compact_result)
 
             collector = StreamCollector()
+            hook_prompts: list[str] = []
+            if self.hook_engine is not None:
+                await self.hook_engine.run_hooks(
+                    LifecycleEvent.PRE_SEND.value,
+                    self._hook_context(
+                        LifecycleEvent.PRE_SEND,
+                        message=self._latest_user_text(conversation),
+                    ),
+                )
+                for note in self._drain_hook_events():
+                    yield note
+                hook_prompts = self.hook_engine.consume_prompt_messages()
+
             api_messages = conversation.to_api_messages(self.protocol)
             if self.use_structured_prompt:
                 api_messages = self._inject_reminder(
@@ -744,6 +940,14 @@ class Agent:
                 api_messages = self._inject_tail_reminder(
                     api_messages,
                     dynamic_reminder,
+                )
+            if hook_prompts:
+                hook_reminder = wrap_system_reminder(
+                    "## Hook Reminders\n\n" + "\n\n".join(hook_prompts)
+                )
+                api_messages = self._inject_tail_reminder(
+                    api_messages,
+                    hook_reminder,
                 )
             stream = self.client.stream_chat(
                 api_messages,
@@ -763,6 +967,16 @@ class Agent:
                 raise
             except Exception as exc:  # noqa: BLE001 - Agent 需把流错误转成事件
                 self._save_partial(conversation, collector.response)
+                if self.hook_engine is not None:
+                    await self.hook_engine.run_hooks(
+                        LifecycleEvent.ERROR.value,
+                        self._hook_context(
+                            LifecycleEvent.ERROR,
+                            error=str(exc),
+                        ),
+                    )
+                    for note in self._drain_hook_events():
+                        yield note
                 yield AgentError(message=str(exc))
                 yield AgentLoopComplete(
                     total_turns=turn,
@@ -799,6 +1013,17 @@ class Agent:
                 cache_creation_tokens=response.cache_creation_tokens,
             )
 
+            if self.hook_engine is not None:
+                await self.hook_engine.run_hooks(
+                    LifecycleEvent.POST_RECEIVE.value,
+                    self._hook_context(
+                        LifecycleEvent.POST_RECEIVE,
+                        message=response.text,
+                    ),
+                )
+                for note in self._drain_hook_events():
+                    yield note
+
             if not response.tool_calls:
                 if response.text or (turn > 1 and tool_rounds > 0):
                     final_text = response.text or "(工具已执行完成)"
@@ -809,6 +1034,16 @@ class Agent:
                     )
                     self._notify(message)
                 self._record_usage_anchor(conversation, response)
+                if self.hook_engine is not None:
+                    await self.hook_engine.run_hooks(
+                        LifecycleEvent.TURN_END.value,
+                        self._hook_context(
+                            LifecycleEvent.TURN_END,
+                            message=response.text,
+                        ),
+                    )
+                    for note in self._drain_hook_events():
+                        yield note
                 yield AgentLoopComplete(
                     total_turns=turn,
                     total_input_tokens=total_in,
@@ -862,27 +1097,61 @@ class Agent:
                         arguments=call.arguments,
                     )
 
-                if batch.concurrent and len(batch.calls) > 1:
-                    try:
-                        outcomes = await asyncio.gather(
-                            *(
-                                self._execute_one(call, effective_mode)
-                                for call in batch.calls
-                            )
-                        )
-                    except asyncio.CancelledError:
-                        for call in all_calls[processed:]:
-                            result_blocks.append(_interrupted_result(call))
-                        message = conversation.add_tool_results_message(
-                            self._prepare_tool_results(
-                                result_blocks,
-                                call_arguments,
-                            )
-                        )
-                        self._notify(message)
-                        raise
+                # 并发批次也逐条先跑 pre_tool_use，绝不漏检。
+                pre_rejections: dict[str, ToolResult] = {}
+                if (
+                    self.hook_engine is not None
+                    and self.hook_engine.has_pre_tool_hooks()
+                ):
+                    for call in batch.calls:
+                        if call.parse_error:
+                            continue
+                        rejection = await self._run_pre_tool_hook(call)
+                        if rejection is not None:
+                            pre_rejections[call.tool_id] = rejection
+                    for note in self._drain_hook_events():
+                        yield note
 
-                    for call, (result, elapsed) in zip(batch.calls, outcomes):
+                if batch.concurrent and len(batch.calls) > 1:
+                    executable = [
+                        call
+                        for call in batch.calls
+                        if call.tool_id not in pre_rejections
+                    ]
+                    outcomes_map: dict[
+                        str, tuple[ToolResult, float]
+                    ] = {}
+                    if executable:
+                        try:
+                            outcomes = await asyncio.gather(
+                                *(
+                                    self._execute_one(call, effective_mode)
+                                    for call in executable
+                                )
+                            )
+                        except asyncio.CancelledError:
+                            for call in all_calls[processed:]:
+                                result_blocks.append(
+                                    _interrupted_result(call)
+                                )
+                            message = conversation.add_tool_results_message(
+                                self._prepare_tool_results(
+                                    result_blocks,
+                                    call_arguments,
+                                )
+                            )
+                            self._notify(message)
+                            raise
+
+                        for call, outcome in zip(executable, outcomes):
+                            outcomes_map[call.tool_id] = outcome
+
+                    for call in batch.calls:
+                        if call.tool_id in pre_rejections:
+                            result = pre_rejections[call.tool_id]
+                            elapsed = 0.0
+                        else:
+                            result, elapsed = outcomes_map[call.tool_id]
                         result_blocks.append(
                             ToolResultBlock(
                                 tool_use_id=call.tool_id,
@@ -898,6 +1167,11 @@ class Agent:
                             is_error=result.is_error,
                             elapsed=elapsed,
                         )
+                        if call.tool_id not in pre_rejections:
+                            if not call.parse_error:
+                                await self._run_post_tool_hook(call, result)
+                    for note in self._drain_hook_events():
+                        yield note
                     processed += len(batch.calls)
                     continue
 
@@ -905,36 +1179,44 @@ class Agent:
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                         break
-                    outcome: tuple[ToolResult, float] | None = None
-                    try:
-                        async for item in self._execute_with_permission(
-                            call,
-                            effective_mode,
-                        ):
-                            if isinstance(item, AgentPermissionRequest):
-                                yield item
-                            else:
-                                outcome = item
-                    except asyncio.CancelledError:
-                        for remaining in all_calls[processed:]:
-                            result_blocks.append(_interrupted_result(remaining))
-                        message = conversation.add_tool_results_message(
-                            self._prepare_tool_results(
-                                result_blocks,
-                                call_arguments,
+                    if call.tool_id in pre_rejections:
+                        result = pre_rejections[call.tool_id]
+                        elapsed = 0.0
+                    else:
+                        outcome: tuple[ToolResult, float] | None = None
+                        try:
+                            async for item in self._execute_with_permission(
+                                call,
+                                effective_mode,
+                            ):
+                                if isinstance(item, AgentPermissionRequest):
+                                    yield item
+                                    for note in self._drain_hook_events():
+                                        yield note
+                                else:
+                                    outcome = item
+                        except asyncio.CancelledError:
+                            for remaining in all_calls[processed:]:
+                                result_blocks.append(
+                                    _interrupted_result(remaining)
+                                )
+                            message = conversation.add_tool_results_message(
+                                self._prepare_tool_results(
+                                    result_blocks,
+                                    call_arguments,
+                                )
                             )
-                        )
-                        self._notify(message)
-                        raise
-                    if outcome is None:
-                        outcome = (
-                            ToolResult(
-                                output=INTERRUPTED_TOOL_OUTPUT,
-                                is_error=True,
-                            ),
-                            0.0,
-                        )
-                    result, elapsed = outcome
+                            self._notify(message)
+                            raise
+                        if outcome is None:
+                            outcome = (
+                                ToolResult(
+                                    output=INTERRUPTED_TOOL_OUTPUT,
+                                    is_error=True,
+                                ),
+                                0.0,
+                            )
+                        result, elapsed = outcome
                     result_blocks.append(
                         ToolResultBlock(
                             tool_use_id=call.tool_id,
@@ -950,6 +1232,11 @@ class Agent:
                         is_error=result.is_error,
                         elapsed=elapsed,
                     )
+                    if call.tool_id not in pre_rejections:
+                        if not call.parse_error:
+                            await self._run_post_tool_hook(call, result)
+                    for note in self._drain_hook_events():
+                        yield note
                     processed += 1
                 if cancelled:
                     break
@@ -968,6 +1255,16 @@ class Agent:
                     self._prepare_tool_results(result_blocks, call_arguments)
                 )
                 self._notify(message)
+                if self.hook_engine is not None:
+                    await self.hook_engine.run_hooks(
+                        LifecycleEvent.TURN_END.value,
+                        self._hook_context(
+                            LifecycleEvent.TURN_END,
+                            message=response.text,
+                        ),
+                    )
+                    for note in self._drain_hook_events():
+                        yield note
                 yield AgentLoopComplete(
                     total_turns=turn,
                     total_input_tokens=total_in,
@@ -982,6 +1279,17 @@ class Agent:
                 self._prepare_tool_results(result_blocks, call_arguments)
             )
             self._notify(message)
+
+            if self.hook_engine is not None:
+                await self.hook_engine.run_hooks(
+                    LifecycleEvent.TURN_END.value,
+                    self._hook_context(
+                        LifecycleEvent.TURN_END,
+                        message=response.text,
+                    ),
+                )
+                for note in self._drain_hook_events():
+                    yield note
 
             if all(block.is_error for block in result_blocks):
                 consecutive_error_turns += 1
@@ -1023,6 +1331,17 @@ class Agent:
             focus=focus,
         )
         if isinstance(result, CompactEvent):
+            if self.hook_engine is not None:
+                await self.hook_engine.run_hooks(
+                    LifecycleEvent.COMPACT.value,
+                    self._hook_context(
+                        LifecycleEvent.COMPACT,
+                        message=(
+                            f"{result.before_tokens} -> "
+                            f"{result.after_tokens}"
+                        ),
+                    ),
+                )
             return AgentCompactNotification(
                 before_tokens=result.before_tokens,
                 after_tokens=result.after_tokens,

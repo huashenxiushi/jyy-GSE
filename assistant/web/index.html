@@ -150,6 +150,96 @@
       background: var(--border);
     }
 
+    .command-card {
+      margin: 10px 0;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: #f8fafc;
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .command-card.error {
+      border-color: #fecaca;
+      background: #fef2f2;
+      color: #991b1b;
+    }
+
+    .hook-notice {
+      margin: 8px 0;
+      padding: 7px 10px;
+      border-left: 3px solid var(--accent);
+      border-radius: 8px;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--muted);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .hook-notice.error {
+      border-left-color: var(--danger);
+      background: rgba(239, 68, 68, 0.08);
+      color: #991b1b;
+    }
+
+    .slash-menu {
+      position: absolute;
+      bottom: calc(100% + 8px);
+      left: 12px;
+      right: 12px;
+      z-index: 40;
+      max-height: 280px;
+      overflow-y: auto;
+      padding: 6px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--panel);
+      box-shadow: var(--shadow);
+    }
+
+    .slash-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .slash-item.active {
+      background: rgba(59, 130, 246, 0.12);
+    }
+
+    .slash-name {
+      flex: 0 0 auto;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .slash-desc {
+      flex: 1 1 auto;
+      overflow: hidden;
+      color: var(--muted);
+      font-size: 12px;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .slash-badge {
+      flex: 0 0 auto;
+      padding: 1px 6px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 10px;
+    }
+
     .mode-picker {
       position: relative;
     }
@@ -639,6 +729,7 @@
     .approval-status.denied { color: var(--danger); }
 
     .composer {
+      position: relative;
       flex: 0 0 auto;
       display: flex;
       align-items: flex-end;
@@ -1060,6 +1151,7 @@
     <main id="messages" class="messages" aria-live="polite"></main>
 
     <footer class="composer">
+      <div id="slashMenu" class="slash-menu" hidden></div>
       <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift + Enter 换行"></textarea>
       <button id="sendBtn" class="send-btn" type="button">发送</button>
     </footer>
@@ -1108,6 +1200,7 @@
     const toastEl = document.getElementById("toast");
     const compactBtn = document.getElementById("compactBtn");
     const contextCapsule = document.getElementById("contextCapsule");
+    const slashMenu = document.getElementById("slashMenu");
     const kbToggleBtn = document.getElementById("kbToggleBtn");
     const kbDrawer = document.getElementById("kbDrawer");
     const kbBackdrop = document.getElementById("kbBackdrop");
@@ -1131,6 +1224,12 @@
     let kbStatsLoaded = false;
     let contextTokens = 0;
     let contextWindow = 128000;
+    let slashCommands = [];
+    let slashMatches = [];
+    let slashIndex = 0;
+    let slashOpen = false;
+    const handledCommandIds = new Set();
+    const userMessageCommandIds = new Set();
 
     /* ---------- 轻量 Markdown 渲染（转义优先，防 XSS） ---------- */
 
@@ -1263,7 +1362,10 @@
       newSessionBtn.disabled = value;
       modeTrigger.disabled = value;
       compactBtn.disabled = value;
-      if (value) closeModeMenu();
+      if (value) {
+        closeModeMenu();
+        closeSlashMenu();
+      }
     }
 
     /* ---------- 上下文占用与压缩 ---------- */
@@ -1315,6 +1417,188 @@
       divider.textContent = label;
       messagesEl.appendChild(divider);
       scrollToBottom();
+    }
+
+    /* ---------- 斜杠命令与 Hook 通知 ---------- */
+
+    const COMMAND_SOURCE_LABELS = {
+      builtin: "内置",
+      skill: "Skill",
+      user: "自定义",
+    };
+
+    function closeSlashMenu() {
+      slashOpen = false;
+      slashMenu.hidden = true;
+      slashMenu.innerHTML = "";
+    }
+
+    async function refreshCommands() {
+      const data = await apiFetch("/api/commands");
+      slashCommands = data.commands || [];
+    }
+
+    function updateSlashMenu() {
+      const value = inputEl.value;
+      if (
+        generating ||
+        !value.startsWith("/") ||
+        /[\s\n]/.test(value)
+      ) {
+        closeSlashMenu();
+        return;
+      }
+      const prefix = value.slice(1).toLowerCase();
+      slashMatches = slashCommands
+        .filter(
+          (command) =>
+            command.name.startsWith(prefix) ||
+            (command.aliases || []).some((alias) =>
+              alias.startsWith(prefix)
+            )
+        )
+        .slice(0, 8);
+      if (!slashMatches.length) {
+        closeSlashMenu();
+        return;
+      }
+      slashOpen = true;
+      if (slashIndex >= slashMatches.length) slashIndex = 0;
+      renderSlashMenu();
+    }
+
+    function renderSlashMenu() {
+      slashMenu.innerHTML = "";
+      slashMatches.forEach((command, index) => {
+        const item = document.createElement("div");
+        item.className = "slash-item";
+        if (index === slashIndex) item.classList.add("active");
+
+        const name = document.createElement("span");
+        name.className = "slash-name";
+        name.textContent = "/" + command.name;
+
+        const desc = document.createElement("span");
+        desc.className = "slash-desc";
+        desc.textContent = command.description || command.usage;
+
+        const badge = document.createElement("span");
+        badge.className = "slash-badge";
+        badge.textContent =
+          COMMAND_SOURCE_LABELS[command.source] || command.source;
+
+        item.appendChild(name);
+        item.appendChild(desc);
+        item.appendChild(badge);
+        item.addEventListener("mousedown", (event) => {
+          event.preventDefault();
+          applySlashSelection(index, true);
+        });
+        slashMenu.appendChild(item);
+      });
+      slashMenu.hidden = false;
+    }
+
+    function applySlashSelection(index, execute) {
+      const item = slashMatches[index];
+      if (!item) return;
+      if (execute) {
+        inputEl.value = "/" + item.name;
+        sendOrStop();
+        return;
+      }
+      inputEl.value = "/" + item.name + " ";
+      closeSlashMenu();
+      autoResizeInput();
+      inputEl.focus();
+    }
+
+    function appendSystemCard(text, isError) {
+      const card = document.createElement("div");
+      card.className = "command-card" + (isError ? " error" : "");
+      card.textContent = text;
+      messagesEl.appendChild(card);
+      scrollToBottom();
+    }
+
+    function appendHookNotice(data) {
+      const notice = document.createElement("div");
+      notice.className =
+        "hook-notice" +
+        (!data.success || data.rejected ? " error" : "");
+      notice.textContent =
+        "Hook " +
+        (data.hook_id || "") +
+        " · " +
+        (data.event || "") +
+        ": " +
+        (data.output || "");
+      messagesEl.appendChild(notice);
+      scrollToBottom();
+    }
+
+    async function renderCommandResult(data) {
+      if (!data || data.handled === false) return;
+      if (data.command_id) {
+        if (handledCommandIds.has(data.command_id)) return;
+        handledCommandIds.add(data.command_id);
+      }
+
+      let synced = false;
+      if (data.state_changed) {
+        try {
+          await syncState();
+        } catch (_) {
+          /* 状态刷新失败不阻断命令结果展示 */
+        }
+        synced = true;
+        refreshCommands().catch(() => {});
+      }
+
+      const systemMessages = data.system_messages || [];
+      systemMessages.forEach((text) => {
+        appendSystemCard(text, data.is_error);
+      });
+      if (
+        data.fork_result &&
+        !systemMessages.includes(data.fork_result)
+      ) {
+        appendSystemCard(data.fork_result, false);
+      }
+
+      if (data.prompt_started && data.dispatched_prompt) {
+        if (
+          data.command_id &&
+          !userMessageCommandIds.has(data.command_id)
+        ) {
+          userMessageCommandIds.add(data.command_id);
+          appendMessage("user", data.dispatched_prompt);
+        }
+        if (!synced) setGenerating(true);
+      }
+
+      if (data.is_error) {
+        const message = systemMessages.join("\n") || "命令执行失败";
+        showToast(message);
+      }
+    }
+
+    async function sendCommand(content) {
+      closeSlashMenu();
+      inputEl.value = "";
+      autoResizeInput();
+      try {
+        const data = await apiFetch("/api/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ input: content, effort: "medium" }),
+        });
+        await renderCommandResult(data);
+      } catch (error) {
+        inputEl.value = content;
+        autoResizeInput();
+        showToast(error.message);
+      }
     }
 
     /* ---------- 消息渲染 ---------- */
@@ -1864,6 +2148,32 @@
           refreshContextUsage().catch(() => {});
           break;
 
+        case "command_result":
+          renderCommandResult(data).catch(() => {});
+          break;
+
+        case "user_message":
+          if (data.command_id) {
+            if (userMessageCommandIds.has(data.command_id)) break;
+            userMessageCommandIds.add(data.command_id);
+          }
+          if (data.content) {
+            streamState = null;
+            setGenerating(true);
+            appendMessage("user", data.content);
+            scrollToBottom();
+          }
+          break;
+
+        case "hook_notification":
+          appendHookNotice(data);
+          break;
+
+        case "mode_changed":
+          currentMode = data.mode || currentMode;
+          updateModeSelect();
+          break;
+
         case "error":
           finalizeStreaming();
           clearUnresolvedApprovalCards();
@@ -2019,7 +2329,7 @@
       await refreshSessions();
     }
 
-    function sendOrStop() {
+    async function sendOrStop() {
       if (generating) {
         if (socket && socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: "cancel" }));
@@ -2029,6 +2339,10 @@
 
       const content = inputEl.value.trim();
       if (!content) return;
+      if (content.startsWith("/")) {
+        await sendCommand(content);
+        return;
+      }
       if (!socket || socket.readyState !== WebSocket.OPEN) {
         showToast("连接尚未建立，请稍候重试");
         return;
@@ -2038,6 +2352,7 @@
       appendMessage("user", content);
       inputEl.value = "";
       autoResizeInput();
+      closeSlashMenu();
       setGenerating(true);
       streamState = null;
       scrollToBottom();
@@ -2051,13 +2366,46 @@
     sendBtn.addEventListener("click", sendOrStop);
 
     inputEl.addEventListener("keydown", (event) => {
+      if (slashOpen) {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          const delta = event.key === "ArrowDown" ? 1 : -1;
+          slashIndex =
+            (slashIndex + delta + slashMatches.length) %
+            slashMatches.length;
+          renderSlashMenu();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closeSlashMenu();
+          return;
+        }
+        if (event.key === "Tab") {
+          event.preventDefault();
+          applySlashSelection(slashIndex, false);
+          return;
+        }
+        if (
+          event.key === "Enter" &&
+          !event.shiftKey &&
+          !event.isComposing
+        ) {
+          event.preventDefault();
+          applySlashSelection(slashIndex, true);
+          return;
+        }
+      }
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         sendOrStop();
       }
     });
 
-    inputEl.addEventListener("input", autoResizeInput);
+    inputEl.addEventListener("input", () => {
+      autoResizeInput();
+      updateSlashMenu();
+    });
 
     providerSelect.addEventListener("change", async () => {
       const target = providerSelect.value;
@@ -2483,6 +2831,7 @@
         showToast(error.message);
       }
 
+      refreshCommands().catch(() => {});
       connectWebSocket();
       inputEl.focus();
     }

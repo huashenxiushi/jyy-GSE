@@ -22,6 +22,7 @@ from assistant.core.events import (
     ToolCallDelta,
     ToolCallStart,
 )
+from assistant.core.hooks import HookEngine, load_hooks
 from assistant.core.tools.registry import create_default_registry
 from assistant.server.app import create_app
 
@@ -130,6 +131,7 @@ def build_client(tmp_path):
         error: Exception | None = None,
         error_after: int | None = None,
         config: AppConfig | None = None,
+        **app_kwargs,
     ):
         created: list[FakeLLMClient] = []
 
@@ -152,6 +154,7 @@ def build_client(tmp_path):
             sessions_dir=tmp_path / "sessions",
             user_data_dir=tmp_path / "user",
             knowledge_dir=tmp_path / "knowledge",
+            **app_kwargs,
         )
         return app, created
 
@@ -1328,3 +1331,347 @@ def test_rollback_after_compaction_preserves_audit_log(build_client):
         loaded = session.load_messages()
         assert loaded[0].content == "压缩后的摘要正文"
         assert loaded[1].content == "保留的答复"
+
+
+# ---------------------------------------------------------------------------
+# Step 9B：斜杠命令、Hook 通知与配置热重载
+# ---------------------------------------------------------------------------
+
+
+def test_commands_endpoint_lists_builtin_and_skill_commands(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        data = client.get("/api/commands").json()
+        names = {command["name"] for command in data["commands"]}
+        assert {
+            "help",
+            "plan",
+            "status",
+            "compact",
+            "skills",
+            "hooks",
+            "summarize-learnings",
+            "commit",
+            "review",
+            "test",
+        } <= names
+        assert all(command["type"] for command in data["commands"])
+
+        filtered = client.get("/api/commands", params={"prefix": "/he"}).json()
+        assert filtered["commands"][0]["name"] == "help"
+
+
+def test_command_endpoint_runs_local_ui_and_query_commands(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        status = client.post(
+            "/api/command",
+            json={"input": "/status"},
+        ).json()
+        assert status["handled"] is True
+        assert status["command_name"] == "status"
+        assert status["is_error"] is False
+        assert any("当前状态" in text for text in status["system_messages"])
+
+        plan = client.post("/api/command", json={"input": "/plan"}).json()
+        assert plan["state_changed"] is True
+        assert client.get("/api/state").json()["mode"] == "plan"
+
+        do = client.post("/api/command", json={"input": "/do"}).json()
+        assert do["state_changed"] is True
+        assert client.get("/api/state").json()["mode"] == "default"
+
+        compacted = client.post(
+            "/api/command",
+            json={"input": "/compact"},
+        ).json()
+        assert compacted["state_changed"] is True
+        assert any("较短" in text for text in compacted["system_messages"])
+
+        skills = client.post("/api/command", json={"input": "/skills"}).json()
+        assert any("summarize-learnings" in text for text in skills["system_messages"])
+
+        hooks = client.post("/api/command", json={"input": "/hooks"}).json()
+        assert hooks["handled"] is True
+
+        cleared = client.post("/api/command", json={"input": "/clear"}).json()
+        assert cleared["state_changed"] is True
+
+
+def test_command_review_fork_does_not_pollute_main_history(build_client):
+    app, _ = build_client(
+        responses=[[TextDelta(text="审查报告：未发现高危问题"), StreamEnd()]]
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/command",
+            json={"input": "/review 检查核心代码"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["command_name"] == "review"
+        assert data["fork_result"] == "审查报告：未发现高危问题"
+        assert data["fork_result"] in data["system_messages"]
+        assert any(
+            "审查报告" in text for text in data["system_messages"]
+        )
+        assert client.get("/api/history").json()["messages"] == []
+        assert client.get("/api/state").json()["running"] is False
+
+
+def test_skills_reload_command_updates_endpoint(build_client, tmp_path):
+    skill_dir = tmp_path / "user" / "skills"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "fresh-skill.md").write_text(
+        "---\n"
+        "name: fresh-skill\n"
+        "description: 动态新增技能\n"
+        "---\n\n执行任务\n",
+        encoding="utf-8",
+    )
+    app, _ = build_client()
+
+    with TestClient(app) as client:
+        reloaded = client.post(
+            "/api/command",
+            json={"input": "/skills reload"},
+        ).json()
+        assert reloaded["state_changed"] is True
+        assert any("已重载" in text for text in reloaded["system_messages"])
+
+        names = {
+            skill["name"] for skill in client.get("/api/skills").json()["skills"]
+        }
+        assert "fresh-skill" in names
+        command_names = {
+            command["name"]
+            for command in client.get("/api/commands").json()["commands"]
+        }
+        assert "fresh-skill" in command_names
+
+
+def test_hooks_reload_command_keeps_old_config_on_error(build_client, tmp_path):
+    local_hooks = tmp_path / ".assistant" / "hooks.local.yaml"
+    local_hooks.parent.mkdir(parents=True)
+    local_hooks.write_text(
+        "hooks:\n"
+        "  - id: local-note\n"
+        "    event: turn_start\n"
+        "    action: {type: prompt, message: LOCAL}\n",
+        encoding="utf-8",
+    )
+    app, _ = build_client()
+
+    with TestClient(app) as client:
+        reloaded = client.post(
+            "/api/command",
+            json={"input": "/hooks reload"},
+        ).json()
+        assert reloaded["is_error"] is False
+        hooks = client.get("/api/hooks").json()
+        assert [hook["id"] for hook in hooks["hooks"]] == ["local-note"]
+        assert hooks["load_error"] is None
+
+        local_hooks.write_text(
+            "hooks:\n"
+            "  - id: bad\n"
+            "    event: turn_start\n"
+            "    reject: true\n"
+            "    action: {type: prompt, message: BAD}\n",
+            encoding="utf-8",
+        )
+        failed = client.post(
+            "/api/command",
+            json={"input": "/hooks reload"},
+        ).json()
+        assert failed["is_error"] is True
+        assert any("已保留旧配置" in text for text in failed["system_messages"])
+
+        hooks = client.get("/api/hooks").json()
+        assert [hook["id"] for hook in hooks["hooks"]] == ["local-note"]
+
+
+def test_hooks_endpoint_load_error_does_not_block_startup(build_client, tmp_path):
+    bad_hooks = tmp_path / "hooks" / "hooks.yaml"
+    bad_hooks.parent.mkdir(parents=True)
+    bad_hooks.write_text(
+        "hooks:\n"
+        "  - id: bad\n"
+        "    event: turn_start\n"
+        "    reject: true\n"
+        "    action: {type: prompt, message: BAD}\n",
+        encoding="utf-8",
+    )
+    app, _ = build_client(hooks_dir=bad_hooks.parent)
+
+    with TestClient(app) as client:
+        data = client.get("/api/hooks").json()
+        assert data["hooks"] == []
+        assert data["load_error"]
+
+
+def test_state_changing_command_returns_409_while_generating(build_client):
+    events = [TextDelta(text=str(index)) for index in range(10)]
+    app, _ = build_client(events=events, delay=0.05)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "慢任务"})
+            assert websocket.receive_json()["type"] == "text_delta"
+
+            assert (
+                client.post(
+                    "/api/command",
+                    json={"input": "/plan"},
+                ).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    "/api/command",
+                    json={"input": "/skills reload"},
+                ).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    "/api/command",
+                    json={"input": "/hooks reload"},
+                ).status_code
+                == 409
+            )
+            allowed = client.post(
+                "/api/command",
+                json={"input": "/status"},
+            )
+            assert allowed.status_code == 200
+            assert allowed.json()["command_name"] == "status"
+
+            help_resp = client.post(
+                "/api/command",
+                json={"input": "/help plan"},
+            )
+            assert help_resp.status_code == 200
+            assert help_resp.json()["command_name"] == "help"
+
+            websocket.send_json({"type": "cancel"})
+            receive_until_done(websocket)
+
+
+def test_ws_slash_command_broadcasts_command_result(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "/plan"})
+            events = receive_until_type(websocket, "command_result")
+            result = events[-1]
+            assert result["handled"] is True
+            assert result["command_name"] == "plan"
+            assert result["state_changed"] is True
+
+            websocket.send_json({"type": "chat", "content": "/status"})
+            events = receive_until_type(websocket, "command_result")
+            assert events[-1]["command_name"] == "status"
+
+
+def test_rest_and_ws_command_share_command_id(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            response = client.post(
+                "/api/command",
+                json={"input": "/status"},
+            ).json()
+            events = receive_until_type(websocket, "command_result")
+            assert events[-1]["command_id"] == response["command_id"]
+
+
+def test_hook_pre_tool_rejection_broadcasts_hook_notification(build_client):
+    hook_engine = HookEngine(
+        load_hooks(
+            [
+                {
+                    "id": "block-shell",
+                    "event": "pre_tool_use",
+                    "if": 'tool == "run_shell"',
+                    "reject": True,
+                    "action": {
+                        "type": "prompt",
+                        "message": "命令被 Hook 拦截",
+                    },
+                }
+            ]
+        )
+    )
+    responses = [
+        [
+            ToolCallComplete(
+                "call_1",
+                "run_shell",
+                {"command": "echo hello"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="改用只读方案"), StreamEnd()],
+    ]
+    app, _ = build_client(
+        responses=responses,
+        hook_engine=hook_engine,
+    )
+
+    with TestClient(app) as client:
+        hooks = client.get("/api/hooks").json()
+        assert [hook["id"] for hook in hooks["hooks"]] == ["block-shell"]
+        assert hooks["hooks"][0]["condition"] == 'tool == "run_shell"'
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "执行命令"})
+            events = receive_until_done(websocket)
+
+        result = next(
+            event for event in events if event["type"] == "tool_result"
+        )
+        assert result["is_error"] is True
+        assert "Hook rejected (block-shell)" in result["output"]
+        assert "命令被 Hook 拦截" in result["output"]
+
+        notifications = [
+            event for event in events if event["type"] == "hook_notification"
+        ]
+        assert len(notifications) == 1
+        assert notifications[0]["rejected"] is True
+        assert notifications[0]["success"] is True
+
+
+def test_session_transition_hooks_fire_on_http_and_commands(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        engine = app.state.hook_engine
+        recorded: list[str] = []
+
+        async def record(event, ctx):
+            recorded.append(event)
+            return []
+
+        engine.run_hooks = record
+        first_session = client.get("/api/state").json()["session_id"]
+
+        recorded.clear()
+        assert client.post("/api/clear").status_code == 200
+        assert recorded == ["session_end", "session_start"]
+
+        recorded.clear()
+        assert client.post("/api/sessions").status_code == 200
+        assert recorded == ["session_end", "session_start"]
+
+        recorded.clear()
+        client.post("/api/command", json={"input": "/session new"})
+        assert recorded == ["session_end", "session_start"]
+
+        recorded.clear()
+        client.post(f"/api/sessions/{first_session}/load")
+        assert recorded == ["session_end", "session_start"]
+
+        recorded.clear()
+        client.post("/api/command", json={"input": "/clear"})
+        assert recorded == ["session_end", "session_start"]

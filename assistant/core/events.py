@@ -171,6 +171,17 @@ class AgentCompactNotification:
     boundary: Any = None
 
 
+@dataclass(frozen=True)
+class AgentHookNotification:
+    """Hook 执行结果通知。"""
+
+    hook_id: str
+    event: str
+    output: str
+    success: bool
+    rejected: bool = False
+
+
 # ---------------------------------------------------------------------------
 # 人在回路（HITL）审批事件
 # ---------------------------------------------------------------------------
@@ -211,5 +222,6 @@ AgentEvent = (
     | AgentLoopComplete
     | AgentError
     | AgentCompactNotification
+    | AgentHookNotification
     | AgentPermissionRequest
 )

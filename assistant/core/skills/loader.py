@@ -1,13 +1,24 @@
-"""轻量 Skill 能力包加载器（两阶段目录 + 热加载）。"""
+"""轻量 Skill 能力包加载器（两阶段目录 + 热加载 + 白名单校验）。"""
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from assistant.core.skills.parser import SkillDef, SkillSource, parse_skill_file
+from assistant.core.skills.parser import (
+    SkillDef,
+    SkillSource,
+    parse_skill_file,
+    validate_skill_tools,
+)
+
+if TYPE_CHECKING:
+    from assistant.core.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+_READ_ONLY_TOOLS = ("read_file", "glob", "grep", "run_shell")
 
 _BUILTIN_SUMMARIZE_LEARNINGS = SkillDef(
     name="summarize-learnings",
@@ -26,8 +37,84 @@ _BUILTIN_SUMMARIZE_LEARNINGS = SkillDef(
     is_directory=False,
 )
 
+_BUILTIN_COMMIT = SkillDef(
+    name="commit",
+    description="审查工作区改动并生成安全、规范的 Git 提交信息。",
+    prompt_body=(
+        "# Commit 变更\n\n"
+        "请按以下步骤准备一次安全的 Git 提交：\n"
+        "1. 运行 `git status` 与 `git diff`，逐个文件审查改动；\n"
+        "2. 确认没有包含 config.yaml、.env、API Key、密码、Cookie 等敏感文件；\n"
+        "3. 检查是否混入无关改动，必要时建议拆分提交；\n"
+        "4. 生成符合 Conventional Commits 的提交信息（feat/fix/chore/refactor/test/docs）；\n"
+        "5. 只有在用户明确要求时才执行 git commit，并解释每个文件的变化。\n\n"
+        "用户附加要求：$ARGUMENTS"
+    ),
+    source="builtin",
+    source_path=None,
+    is_directory=False,
+    mode="inline",
+    context="full",
+    allowed_tools=_READ_ONLY_TOOLS,
+)
+
+_BUILTIN_REVIEW = SkillDef(
+    name="review",
+    description="在隔离只读上下文中审查代码/文档，返回结构化问题清单与修复建议。",
+    prompt_body=(
+        "# 只读代码审查\n\n"
+        "你正在一个隔离的 fork 上下文中执行只读审查。请：\n"
+        "1. 先明确审查范围（用户参数，或最近对话涉及的文件/目录）；\n"
+        "2. 使用 read_file / glob / grep / run_shell 收集事实；\n"
+        "3. 从正确性、安全性、可维护性、性能与测试覆盖五个维度列出问题；\n"
+        "4. 每条问题标注文件路径、行号、严重级别与修复建议；\n"
+        "5. 不要修改任何文件，最终只输出审查报告。\n\n"
+        "审查目标：$ARGUMENTS"
+    ),
+    source="builtin",
+    source_path=None,
+    is_directory=False,
+    mode="fork",
+    context="recent",
+    allowed_tools=_READ_ONLY_TOOLS,
+)
+
+_BUILTIN_TEST = SkillDef(
+    name="test",
+    description="定位相关测试、运行 uv run python -m pytest 并诊断失败原因。",
+    prompt_body=(
+        "# 定位并运行测试\n\n"
+        "请按以下步骤工作：\n"
+        "1. 先阅读相关源码与测试，定位本次改动对应的测试范围；\n"
+        "2. 在项目根目录运行 `uv run python -m pytest`"
+        "（Windows/Linux 通用，必要时附加目标测试文件）；\n"
+        "3. 如果测试失败，逐条分析根因，优先做最小修复并重新运行；\n"
+        "4. 最终给出测试结果摘要、失败原因与修复说明。\n\n"
+        "用户附加要求：$ARGUMENTS"
+    ),
+    source="builtin",
+    source_path=None,
+    is_directory=False,
+    mode="inline",
+    context="full",
+    allowed_tools=(
+        "read_file",
+        "write_file",
+        "edit_file",
+        "glob",
+        "grep",
+        "run_shell",
+    ),
+)
+
 BUILTIN_SKILLS: dict[str, SkillDef] = {
-    _BUILTIN_SUMMARIZE_LEARNINGS.name: _BUILTIN_SUMMARIZE_LEARNINGS,
+    skill.name: skill
+    for skill in (
+        _BUILTIN_SUMMARIZE_LEARNINGS,
+        _BUILTIN_COMMIT,
+        _BUILTIN_REVIEW,
+        _BUILTIN_TEST,
+    )
 }
 
 
@@ -53,6 +140,7 @@ class SkillLoader:
             else (root / ".assistant" / "skills").resolve()
         )
         self._cache: dict[str, SkillDef] | None = None
+        self._signature: tuple[tuple[str, float], ...] = ()
 
     def _load_skill_safely(
         self,
@@ -89,19 +177,66 @@ class SkillLoader:
                     skills.append(skill)
         return skills
 
-    def load_all(self) -> dict[str, SkillDef]:
+    def _build_cache(self) -> dict[str, SkillDef]:
         loaded: dict[str, SkillDef] = dict(BUILTIN_SKILLS)
         for skill in self._scan_directory(self.user_skills_dir, "user"):
             loaded[skill.name] = skill
         for skill in self._scan_directory(self.project_skills_dir, "project"):
             loaded[skill.name] = skill
-        self._cache = loaded
-        return dict(loaded)
+        return loaded
+
+    def _scan_signature(self) -> tuple[tuple[str, float], ...]:
+        entries: list[tuple[str, float]] = []
+        for directory in (self.user_skills_dir, self.project_skills_dir):
+            if not directory.is_dir():
+                continue
+            try:
+                entries.append((str(directory), directory.stat().st_mtime))
+                for path in sorted(directory.glob("*.md")):
+                    entries.append((str(path), path.stat().st_mtime))
+                for child in sorted(directory.iterdir()):
+                    if not child.is_dir():
+                        continue
+                    entries.append((str(child), child.stat().st_mtime))
+                    skill_file = child / "SKILL.md"
+                    if skill_file.is_file():
+                        entries.append(
+                            (str(skill_file), skill_file.stat().st_mtime)
+                        )
+            except OSError:
+                continue
+        return tuple(entries)
+
+    def load_all(self) -> dict[str, SkillDef]:
+        self._cache = self._build_cache()
+        self._signature = self._scan_signature()
+        return dict(self._cache)
 
     def _ensure_loaded(self) -> dict[str, SkillDef]:
         if self._cache is None:
             return self.load_all()
         return self._cache
+
+    def needs_reload(self) -> bool:
+        """目录或文件发生变化时返回 True（仅在已有缓存时比较）。"""
+        if self._cache is None:
+            return True
+        return self._scan_signature() != self._signature
+
+    def reload(
+        self,
+        registry: "ToolRegistry | None" = None,
+    ) -> dict[str, SkillDef]:
+        """重新加载；若传入 registry，白名单校验失败时保留旧缓存。"""
+        candidate = self._build_cache()
+        if registry is not None:
+            validate_skill_tools(candidate.values(), registry)
+        self._cache = candidate
+        self._signature = self._scan_signature()
+        return dict(candidate)
+
+    def validate_tools(self, registry: "ToolRegistry") -> None:
+        validate_skill_tools(self.list_skills(), registry)
 
     def get(self, name: str) -> SkillDef | None:
         cache = self._ensure_loaded()

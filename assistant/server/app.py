@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,12 +19,24 @@ from pydantic import BaseModel
 
 from assistant.core.agent import Agent, AgentMode, EffortLevel
 from assistant.core.client import LLMClient, create_client
+from assistant.core.commands import (
+    CommandError,
+    CommandRegistry,
+    CommandResult,
+    complete_commands,
+    dispatch_command,
+    load_user_commands,
+    parse_command,
+    register_builtin_commands,
+    register_skill_commands,
+)
 from assistant.core.config import AppConfig, ConfigError, ProviderConfig, load_config
 from assistant.core.context import CompactCircuitBreaker, RecoveryState
 from assistant.core.conversation import ConversationManager, Message
 from assistant.core.events import (
     AgentCompactNotification,
     AgentError,
+    AgentHookNotification,
     AgentLoopComplete,
     AgentPermissionRequest,
     AgentTextDelta,
@@ -35,6 +48,13 @@ from assistant.core.events import (
     ApprovalAction,
     ApprovalDecision,
 )
+from assistant.core.hooks import (
+    HookConfigError,
+    HookContext,
+    HookEngine,
+    LifecycleEvent,
+    load_hooks_from_files,
+)
 from assistant.core.memory.instructions import load_instructions
 from assistant.core.memory.store import MemoryStore
 from assistant.core.permissions import (
@@ -43,7 +63,9 @@ from assistant.core.permissions import (
     create_default_checker,
 )
 from assistant.core.session import DEFAULT_SESSIONS_DIR, SessionManager
+from assistant.core.skills.executor import SkillExecutor
 from assistant.core.skills.loader import SkillLoader
+from assistant.core.skills.parser import SkillDef, SkillValidationError
 from assistant.core.tools.load_skill import LoadSkillTool
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 from assistant.core.tools.save_memory import SaveMemoryTool
@@ -90,6 +112,11 @@ class CompactRequest(BaseModel):
     focus: str = ""
 
 
+class CommandRequest(BaseModel):
+    input: str
+    effort: EffortLevel = "medium"
+
+
 @dataclass
 class PendingApproval:
     request_id: str
@@ -115,7 +142,10 @@ class PendingApproval:
 
 def _is_generating(app: FastAPI) -> bool:
     task = app.state.active_task
-    return task is not None and not task.done()
+    return (
+        (task is not None and not task.done())
+        or bool(getattr(app.state, "running_command", False))
+    )
 
 
 def create_app(
@@ -129,6 +159,9 @@ def create_app(
     user_data_dir: str | Path | None = None,
     knowledge_service: KnowledgeBaseService | None = None,
     knowledge_dir: str | Path | None = None,
+    command_registry: CommandRegistry | None = None,
+    hook_engine: HookEngine | None = None,
+    hooks_dir: str | Path | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -172,6 +205,7 @@ def create_app(
     skill_loader.load_all()
     instructions = load_instructions(project_root, user_dir=user_root)
     active_skills: dict[str, str] = {}
+    active_skill_tools: dict[str, tuple[str, ...]] = {}
 
     if knowledge_service is None:
         kb_dir = (
@@ -186,12 +220,49 @@ def create_app(
         )
         knowledge_service = KnowledgeBaseService(kb_dir, kb_db)
 
+    def _current_client() -> LLMClient:
+        return app.state.client
+
+    def _current_protocol() -> Literal["openai", "anthropic"]:
+        return app.state.current_provider.protocol
+
+    def _current_recovery() -> RecoveryState:
+        return app.state.recovery_state
+
+    def _current_context_window() -> int:
+        return app.state.current_provider.context_window
+
+    def _resolve_model(
+        name: str,
+    ) -> tuple[LLMClient, Literal["openai", "anthropic"], bool] | None:
+        provider = config.get_provider(name)
+        return client_factory(provider), provider.protocol, True
+
+    skill_executor = SkillExecutor(
+        client_getter=_current_client,
+        protocol_getter=_current_protocol,
+        registry=registry,
+        work_dir=project_root,
+        active_skills=active_skills,
+        active_skill_tools=active_skill_tools,
+        permission_checker=permission_checker,
+        recovery_state_getter=_current_recovery,
+        client_resolver=_resolve_model,
+        context_window_getter=_current_context_window,
+    )
+
+    def _activate_skill(skill: SkillDef, rendered: str) -> None:
+        active_skills[skill.name] = rendered
+        active_skill_tools[skill.name] = skill.allowed_tools
+
     if registry.get("load_skill") is None:
         registry.register(
             LoadSkillTool(
                 skill_loader,
-                on_activate=lambda name, sop: active_skills.__setitem__(name, sop),
                 work_dir=project_root,
+                on_activate_skill=_activate_skill,
+                skill_executor=skill_executor,
+                conversation_getter=lambda: app.state.conversation,
             )
         )
     if registry.get("save_memory") is None:
@@ -207,6 +278,50 @@ def create_app(
             ReindexKnowledgeTool(knowledge_service, work_dir=project_root)
         )
 
+    # 启动期严格校验 Skill 白名单引用的工具均已注册。
+    skill_loader.validate_tools(registry)
+
+    def _hooks_paths() -> tuple[Path, Path, Path]:
+        if hooks_dir is not None:
+            base = Path(hooks_dir).expanduser().resolve()
+            user_hooks = (
+                base if base.suffix in (".yaml", ".yml") else base / "hooks.yaml"
+            )
+        else:
+            user_hooks = user_root / "hooks.yaml"
+        return (
+            user_hooks,
+            project_root / ".assistant" / "hooks.yaml",
+            project_root / ".assistant" / "hooks.local.yaml",
+        )
+
+    def _build_hook_engine() -> HookEngine:
+        user_hooks, project_hooks, local_hooks = _hooks_paths()
+        return HookEngine(
+            load_hooks_from_files(user_hooks, project_hooks, local_hooks),
+            work_dir=project_root,
+        )
+
+    hook_load_error: str | None = None
+    if hook_engine is None:
+        try:
+            hook_engine = _build_hook_engine()
+        except Exception as exc:  # noqa: BLE001 - 配置错误不阻断 Web 启动
+            hook_load_error = str(exc)
+            hook_engine = HookEngine([], work_dir=project_root)
+
+    skill_executor.hook_engine = hook_engine
+
+    if command_registry is None:
+        command_registry = CommandRegistry()
+        register_builtin_commands(command_registry)
+        for command in load_user_commands(project_root, user_dir=user_root):
+            try:
+                command_registry.register(command)
+            except ValueError:
+                continue
+    register_skill_commands(command_registry, skill_loader)
+
     session_manager = SessionManager(
         sessions_dir if sessions_dir is not None else DEFAULT_SESSIONS_DIR
     )
@@ -214,20 +329,53 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        yield
-        for pending in list(app.state.pending_approvals.values()):
-            if not pending.future.done():
-                pending.future.cancel()
-        app.state.pending_approvals.clear()
-        active = app.state.active_task
-        if active is not None and not active.done():
-            if app.state.cancel_event is not None:
-                app.state.cancel_event.set()
-            active.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await active
-        await app.state.client.aclose()
-        app.state.knowledge_service.close()
+        await app.state.hook_engine.run_hooks(
+            LifecycleEvent.STARTUP.value,
+            HookContext(
+                event_name=LifecycleEvent.STARTUP.value,
+                work_dir=project_root,
+            ),
+        )
+        await app.state.hook_engine.run_hooks(
+            LifecycleEvent.SESSION_START.value,
+            HookContext(
+                event_name=LifecycleEvent.SESSION_START.value,
+                work_dir=project_root,
+            ),
+        )
+        app.state.hook_engine.drain_notifications()
+        try:
+            yield
+        finally:
+            for pending in list(app.state.pending_approvals.values()):
+                if not pending.future.done():
+                    pending.future.cancel()
+            app.state.pending_approvals.clear()
+            active = app.state.active_task
+            if active is not None and not active.done():
+                if app.state.cancel_event is not None:
+                    app.state.cancel_event.set()
+                active.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await active
+            await app.state.hook_engine.run_hooks(
+                LifecycleEvent.SESSION_END.value,
+                HookContext(
+                    event_name=LifecycleEvent.SESSION_END.value,
+                    work_dir=project_root,
+                ),
+            )
+            await app.state.hook_engine.run_hooks(
+                LifecycleEvent.SHUTDOWN.value,
+                HookContext(
+                    event_name=LifecycleEvent.SHUTDOWN.value,
+                    work_dir=project_root,
+                ),
+            )
+            app.state.hook_engine.drain_notifications()
+            await app.state.hook_engine.aclose()
+            await app.state.client.aclose()
+            app.state.knowledge_service.close()
 
     app = FastAPI(title="会成长的个人助手", lifespan=lifespan)
     app.state.config = config
@@ -240,8 +388,10 @@ def create_app(
     app.state.permission_checker = permission_checker
     app.state.memory_store = memory_store
     app.state.skill_loader = skill_loader
+    app.state.skill_executor = skill_executor
     app.state.knowledge_service = knowledge_service
     app.state.active_skills = active_skills
+    app.state.active_skill_tools = active_skill_tools
     app.state.instructions = instructions
     app.state.pending_approvals: dict[str, PendingApproval] = {}
     app.state.resolved_approvals: set[str] = set()
@@ -253,6 +403,10 @@ def create_app(
     app.state.active_events: list[dict[str, Any]] = []
     app.state.compact_breaker = CompactCircuitBreaker()
     app.state.recovery_state = RecoveryState()
+    app.state.command_registry = command_registry
+    app.state.hook_engine = hook_engine
+    app.state.hook_load_error = hook_load_error
+    app.state.running_command = False
     app.state.total_usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -264,6 +418,39 @@ def create_app(
         """会话切换/清空时重置压缩熔断与恢复快照，避免跨会话泄漏。"""
         app.state.compact_breaker = CompactCircuitBreaker()
         app.state.recovery_state = RecoveryState()
+
+    def _reset_runtime_state(*, clear_conversation: bool) -> None:
+        if clear_conversation:
+            app.state.conversation.clear()
+        app.state.permission_checker.clear_session_allows()
+        app.state.active_skills.clear()
+        app.state.active_skill_tools.clear()
+        _reset_compression_state()
+        app.state.total_usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        }
+
+    async def _fire_session_transition_hooks() -> None:
+        """会话新建/切换/清空时依次触发 session_end 与 session_start。"""
+        engine: HookEngine = app.state.hook_engine
+        await engine.run_hooks(
+            LifecycleEvent.SESSION_END.value,
+            HookContext(
+                event_name=LifecycleEvent.SESSION_END.value,
+                work_dir=project_root,
+            ),
+        )
+        await engine.run_hooks(
+            LifecycleEvent.SESSION_START.value,
+            HookContext(
+                event_name=LifecycleEvent.SESSION_START.value,
+                work_dir=project_root,
+            ),
+        )
+        engine.drain_notifications()
 
     @app.get("/")
     async def index() -> HTMLResponse:
@@ -321,10 +508,69 @@ def create_app(
                     "description": skill.description,
                     "source": skill.source,
                     "is_directory": skill.is_directory,
+                    "mode": skill.mode,
+                    "context": skill.context,
+                    "allowed_tools": list(skill.allowed_tools),
+                    "model": skill.model,
                 }
                 for skill in loader.list_skills()
             ],
             "active": list(app.state.active_skills.keys()),
+        }
+
+    @app.get("/api/commands")
+    async def commands(prefix: str | None = Query(default=None)) -> dict:
+        registry: CommandRegistry = app.state.command_registry
+        if prefix is not None:
+            items = complete_commands(registry, prefix)
+            return {
+                "commands": [
+                    {
+                        "name": item.name,
+                        "aliases": list(item.aliases),
+                        "description": item.description,
+                        "usage": item.usage,
+                        "arg_prompt": item.arg_prompt,
+                        "type": item.type.value,
+                        "source": item.source,
+                    }
+                    for item in items
+                ]
+            }
+        return {
+            "commands": [
+                {
+                    "name": command.name,
+                    "aliases": list(command.aliases),
+                    "description": command.description,
+                    "usage": command.usage or f"/{command.name}",
+                    "arg_prompt": command.arg_prompt,
+                    "type": command.type.value,
+                    "source": command.source,
+                }
+                for command in registry.list_commands()
+            ]
+        }
+
+    @app.get("/api/hooks")
+    async def hooks() -> dict:
+        engine: HookEngine = app.state.hook_engine
+        return {
+            "hooks": [
+                {
+                    "id": hook.id,
+                    "event": hook.event,
+                    "condition": (
+                        None if hook.condition is None else str(hook.condition)
+                    ),
+                    "action_type": hook.action.type,
+                    "reject": hook.reject,
+                    "once": hook.once,
+                    "async": hook.async_exec,
+                }
+                for hook in engine.hooks
+            ],
+            "load_error": app.state.hook_load_error,
         }
 
     @app.get("/api/knowledge")
@@ -419,43 +665,9 @@ def create_app(
             raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
 
         focus = payload.focus if payload is not None else ""
-        session = app.state.current_session
-        provider = app.state.current_provider
-        agent = Agent(
-            client=app.state.client,
-            registry=app.state.tool_registry,
-            protocol=provider.protocol,
-            mode=app.state.mode,
-            work_dir=project_root,
-            context_window=provider.context_window,
-            sessions_dir=app.state.session_manager.sessions_dir,
-            session_id=session.session_id,
-            transcript_path=str(session.path),
-            enable_context_compression=True,
-            compact_breaker=app.state.compact_breaker,
-            recovery_state=app.state.recovery_state,
-        )
-        result = await agent.manual_compact(
-            app.state.conversation,
-            focus=focus,
-        )
+        result = await _perform_manual_compact(focus)
         if not isinstance(result, AgentCompactNotification):
             return {"status": "skipped", "message": result.message}
-
-        if result.boundary is not None:
-            session.append_compact_boundary(
-                result.boundary.summary,
-                list(result.boundary.keep),
-                result.boundary.summary_content,
-            )
-        await _broadcast(
-            {
-                "type": "compact",
-                "before_tokens": result.before_tokens,
-                "after_tokens": result.after_tokens,
-                "message": result.message,
-            }
-        )
         return {
             "status": "compacted",
             "before_tokens": result.before_tokens,
@@ -463,6 +675,32 @@ def create_app(
             "message": result.message,
             "messages": app.state.conversation.to_public_history(),
         }
+
+    @app.post("/api/command")
+    async def run_command(payload: CommandRequest) -> dict:
+        name, args, is_command = parse_command(payload.input)
+        if not is_command:
+            return {
+                "handled": False,
+                "command_id": "",
+                "command_name": "",
+                "system_messages": [],
+                "state_changed": False,
+                "prompt_started": False,
+                "dispatched_prompt": "",
+                "fork_result": None,
+                "is_error": False,
+            }
+        if _is_generating(app) and not _command_allowed_while_generating(
+            name,
+            args,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="正在生成回复或执行命令，请等待或点击停止",
+            )
+        result = await _execute_slash_command(payload.input, payload.effort)
+        return _command_payload(result)
 
     @app.post("/api/provider")
     async def switch_provider(payload: ProviderSwitchRequest) -> dict[str, str]:
@@ -500,15 +738,8 @@ def create_app(
             raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
         app.state.conversation.clear()
         app.state.current_session.clear()
-        app.state.permission_checker.clear_session_allows()
-        app.state.active_skills.clear()
-        _reset_compression_state()
-        app.state.total_usage = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_creation_tokens": 0,
-        }
+        _reset_runtime_state(clear_conversation=False)
+        await _fire_session_transition_hooks()
         return {"status": "cleared"}
 
     @app.get("/api/sessions")
@@ -527,16 +758,8 @@ def create_app(
             raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
         session = app.state.session_manager.create_session()
         app.state.current_session = session
-        app.state.conversation.clear()
-        app.state.permission_checker.clear_session_allows()
-        app.state.active_skills.clear()
-        _reset_compression_state()
-        app.state.total_usage = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_creation_tokens": 0,
-        }
+        _reset_runtime_state(clear_conversation=True)
+        await _fire_session_transition_hooks()
         return {"session_id": session.session_id}
 
     @app.post("/api/sessions/{session_id}/load")
@@ -552,15 +775,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="会话不存在") from exc
 
         app.state.current_session = session
-        app.state.permission_checker.clear_session_allows()
-        app.state.active_skills.clear()
-        _reset_compression_state()
-        app.state.total_usage = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_creation_tokens": 0,
-        }
+        _reset_runtime_state(clear_conversation=False)
+        await _fire_session_transition_hooks()
         return {
             "session_id": session.session_id,
             "messages": app.state.conversation.to_public_history(),
@@ -627,6 +843,284 @@ def create_app(
                 pending.future.cancel()
         app.state.pending_approvals.clear()
 
+    async def _perform_manual_compact(
+        focus: str,
+    ) -> AgentCompactNotification | AgentError:
+        session = app.state.current_session
+        provider = app.state.current_provider
+        agent = Agent(
+            client=app.state.client,
+            registry=app.state.tool_registry,
+            protocol=provider.protocol,
+            mode=app.state.mode,
+            work_dir=project_root,
+            context_window=provider.context_window,
+            sessions_dir=app.state.session_manager.sessions_dir,
+            session_id=session.session_id,
+            transcript_path=str(session.path),
+            enable_context_compression=True,
+            compact_breaker=app.state.compact_breaker,
+            recovery_state=app.state.recovery_state,
+            active_skills=app.state.active_skills,
+            active_skill_tools=app.state.active_skill_tools,
+            hook_engine=app.state.hook_engine,
+        )
+        result = await agent.manual_compact(app.state.conversation, focus=focus)
+        if isinstance(result, AgentCompactNotification):
+            if result.boundary is not None:
+                session.append_compact_boundary(
+                    result.boundary.summary,
+                    list(result.boundary.keep),
+                    result.boundary.summary_content,
+                )
+            await _broadcast(
+                {
+                    "type": "compact",
+                    "before_tokens": result.before_tokens,
+                    "after_tokens": result.after_tokens,
+                    "message": result.message,
+                }
+            )
+        return result
+
+    def _command_allowed_while_generating(name: str, args: str) -> bool:
+        command = app.state.command_registry.find(name)
+        primary = command.name if command is not None else name
+        stripped_args = args.strip()
+        if primary == "help":
+            return True
+        if primary in {"status", "memory", "skills", "hooks"}:
+            return not stripped_args
+        if primary == "permission":
+            return not stripped_args
+        if primary == "session":
+            return (
+                not stripped_args
+                or stripped_args.lower() == "list"
+            )
+        return False
+
+    def _command_payload(result: CommandResult) -> dict[str, Any]:
+        return {
+            "handled": result.handled,
+            "command_id": result.command_id,
+            "command_name": result.command_name,
+            "system_messages": result.system_messages,
+            "state_changed": result.state_changed,
+            "prompt_started": result.prompt_started,
+            "dispatched_prompt": result.dispatched_prompt,
+            "fork_result": result.fork_result,
+            "is_error": result.is_error,
+        }
+
+    class _WebCommandController:
+        """把命令控制协议桥接到 FastAPI / WebSocket 状态。"""
+
+        def __init__(
+            self,
+            command_id: str,
+            effort: EffortLevel = "medium",
+        ) -> None:
+            self.command_id = command_id
+            self.effort = effort
+            self.system_messages: list[str] = []
+            self.state_changed = False
+            self.prompt_started = False
+            self.dispatched_prompt = ""
+            self.fork_result: str | None = None
+
+        async def emit_system_message(self, text: str) -> None:
+            self.system_messages.append(text)
+
+        async def send_user_message(self, text: str) -> None:
+            if _is_generating(app):
+                raise CommandError("正在生成回复，请等待或点击停止")
+            self.prompt_started = True
+            self.dispatched_prompt = text
+            await _broadcast(
+                {
+                    "type": "user_message",
+                    "command_id": self.command_id,
+                    "content": text,
+                }
+            )
+            app.state.active_task = asyncio.create_task(
+                _run_agent_turn(text, self.effort)
+            )
+
+        async def set_mode(self, mode: AgentMode) -> None:
+            app.state.mode = mode
+            app.state.permission_checker.mode = PermissionMode(mode)
+            await _broadcast({"type": "mode_changed", "mode": mode})
+
+        async def clear_session(self) -> None:
+            app.state.current_session.clear()
+            _reset_runtime_state(clear_conversation=True)
+            await _fire_session_transition_hooks()
+
+        async def compact_context(self, focus: str = "") -> str:
+            result = await _perform_manual_compact(focus)
+            return result.message
+
+        async def list_sessions_text(self) -> str:
+            summaries = app.state.session_manager.list_sessions()
+            current = app.state.current_session.session_id
+            if not summaries:
+                return "暂无历史会话。"
+            lines = ["## 历史会话"]
+            for summary in summaries:
+                marker = "*" if summary.session_id == current else "-"
+                lines.append(
+                    f"{marker} {summary.session_id} | {summary.title} "
+                    f"({summary.message_count} 条)"
+                )
+            return "\n".join(lines)
+
+        async def create_new_session(self) -> str:
+            session = app.state.session_manager.create_session()
+            app.state.current_session = session
+            _reset_runtime_state(clear_conversation=True)
+            await _fire_session_transition_hooks()
+            return session.session_id
+
+        async def load_session_by_id(self, session_id: str) -> str:
+            try:
+                session = app.state.session_manager.load_into_conversation(
+                    session_id,
+                    app.state.conversation,
+                )
+            except FileNotFoundError as exc:
+                raise CommandError(f"会话不存在: {session_id}") from exc
+            app.state.current_session = session
+            _reset_runtime_state(clear_conversation=False)
+            await _fire_session_transition_hooks()
+            return f"已加载会话: {session.session_id}"
+
+        async def get_status_text(self) -> str:
+            provider = app.state.current_provider
+            usage = app.state.total_usage
+            skills = ", ".join(sorted(app.state.active_skills)) or "无"
+            return "\n".join(
+                [
+                    "## 当前状态",
+                    f"- 会话: {app.state.current_session.session_id}",
+                    f"- 模型: {provider.name} / {provider.model}",
+                    f"- 权限模式: {app.state.mode}",
+                    f"- 上下文: "
+                    f"{app.state.conversation.current_tokens():,} / "
+                    f"{provider.context_window:,} tokens",
+                    f"- 累计用量: input={usage['input_tokens']:,} "
+                    f"output={usage['output_tokens']:,}",
+                    f"- 缓存: read={usage['cache_read_tokens']:,} "
+                    f"creation={usage['cache_creation_tokens']:,}",
+                    f"- 已激活 Skill: {skills}",
+                    f"- 已加载 Hook: {len(app.state.hook_engine.hooks)}",
+                ]
+            )
+
+        async def get_memory_text(self) -> str:
+            store: MemoryStore = app.state.memory_store
+            entries = store.list_entries()
+            lines = ["## 自动记忆"]
+            if entries:
+                for entry in entries:
+                    lines.append(
+                        f"- {entry.name} [{entry.type}/{entry.scope}] "
+                        f"{entry.description}"
+                    )
+            else:
+                lines.append("（暂无持久化记忆）")
+            prompt = store.build_memory_prompt()
+            if prompt:
+                lines.append("\n### MEMORY 索引摘要\n" + prompt)
+            return "\n".join(lines)
+
+        async def get_permissions_text(self) -> str:
+            checker: PermissionChecker = app.state.permission_checker
+            lines = [f"当前权限模式: {checker.mode.value}", "## 规则"]
+            rules = checker.rule_engine.list_rules()
+            if rules:
+                for rule in rules:
+                    lines.append(
+                        f"- [{rule['source']}] {rule['effect']} "
+                        f"{rule['rule']}"
+                    )
+            else:
+                lines.append("（无持久化规则）")
+            lines.append("## 本会话放行")
+            session_allows = checker.session_allows
+            if session_allows:
+                for item in session_allows:
+                    lines.append(
+                        f"- {item['tool_name']}({item['pattern']})"
+                    )
+            else:
+                lines.append("（无）")
+            return "\n".join(lines)
+
+        async def reload_skills(self) -> str:
+            loader: SkillLoader = app.state.skill_loader
+            try:
+                loaded = loader.reload(app.state.tool_registry)
+            except SkillValidationError as exc:
+                raise CommandError(
+                    f"Skill 热重载失败（已保留旧缓存）: {exc}"
+                ) from exc
+            register_skill_commands(
+                app.state.command_registry,
+                loader,
+            )
+            return f"已重载 {len(loaded)} 个 Skill，并刷新快捷命令。"
+
+        async def reload_hooks(self) -> str:
+            try:
+                new_engine = _build_hook_engine()
+            except HookConfigError as exc:
+                raise CommandError(
+                    f"Hook 重载失败（已保留旧配置）: {exc}"
+                ) from exc
+            old_engine = app.state.hook_engine
+            app.state.hook_engine = new_engine
+            app.state.hook_load_error = None
+            app.state.skill_executor.hook_engine = new_engine
+            await old_engine.aclose()
+            return f"已重载 {len(new_engine.hooks)} 个 Hook。"
+
+        async def run_fork_skill(self, skill: SkillDef, args: str) -> str:
+            app.state.running_command = True
+            try:
+                result = await app.state.skill_executor.execute_fork(
+                    skill,
+                    args,
+                    app.state.conversation,
+                )
+            finally:
+                app.state.running_command = False
+            self.fork_result = result.output
+            return result.output
+
+        def mark_state_changed(self) -> None:
+            self.state_changed = True
+
+    async def _execute_slash_command(
+        text: str,
+        effort: EffortLevel = "medium",
+    ) -> CommandResult:
+        command_id = uuid.uuid4().hex
+        controller = _WebCommandController(command_id, effort)
+        result = await dispatch_command(
+            text,
+            app.state.command_registry,
+            controller,
+            skill_loader=app.state.skill_loader,
+            skill_executor=app.state.skill_executor,
+            hook_engine=app.state.hook_engine,
+        )
+        result.command_id = command_id
+        await _broadcast({"type": "command_result", **_command_payload(result)})
+        return result
+
+
     async def _run_agent_turn(content: str, effort: EffortLevel = "medium") -> None:
         conversation_manager: ConversationManager = app.state.conversation
         session = app.state.current_session
@@ -663,6 +1157,8 @@ def create_app(
             enable_context_compression=True,
             compact_breaker=app.state.compact_breaker,
             recovery_state=app.state.recovery_state,
+            active_skill_tools=app.state.active_skill_tools,
+            hook_engine=app.state.hook_engine,
         )
 
         user_message = conversation_manager.add_user_message(content)
@@ -744,6 +1240,17 @@ def create_app(
                 elif isinstance(event, AgentError):
                     await _broadcast(
                         {"type": "error", "message": event.message}
+                    )
+                elif isinstance(event, AgentHookNotification):
+                    await emit(
+                        {
+                            "type": "hook_notification",
+                            "hook_id": event.hook_id,
+                            "event": event.event,
+                            "output": event.output,
+                            "success": event.success,
+                            "rejected": event.rejected,
+                        }
                     )
                 elif isinstance(event, AgentCompactNotification):
                     if event.boundary is not None:
@@ -897,6 +1404,27 @@ def create_app(
                         await websocket.send_json(
                             {"type": "error", "message": f"无效的 effort: {effort}"}
                         )
+                        continue
+                    if content.strip().startswith("/"):
+                        name, args, _ = parse_command(content)
+                        if (
+                            _is_generating(app)
+                            and not _command_allowed_while_generating(
+                                name,
+                                args,
+                            )
+                        ):
+                            await websocket.send_json(
+                                {
+                                    "type": "error",
+                                    "message": (
+                                        "正在生成回复或执行命令，"
+                                        "请等待或点击停止"
+                                    ),
+                                }
+                            )
+                            continue
+                        await _execute_slash_command(content, effort)
                         continue
                     if _is_generating(app):
                         await websocket.send_json(
