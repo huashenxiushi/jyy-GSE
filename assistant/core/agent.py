@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping
@@ -35,6 +35,7 @@ from assistant.core.events import (
     AgentHookNotification,
     AgentLoopComplete,
     AgentPermissionRequest,
+    AgentSubAgentEvent,
     AgentTextDelta,
     AgentThinkingDelta,
     AgentToolCallStart,
@@ -51,6 +52,9 @@ from assistant.core.events import (
     ToolCallDelta,
     ToolCallStart,
 )
+from assistant.core.agents.loader import AgentLoader
+from assistant.core.agents.notification import format_task_notifications
+from assistant.core.agents.task_manager import TaskManager, TaskNotification
 from assistant.core.hooks.engine import HookEngine
 from assistant.core.hooks.events import LifecycleEvent
 from assistant.core.hooks.models import HookContext
@@ -223,6 +227,11 @@ class Agent:
         active_skill_tools: dict[str, tuple[str, ...]] | None = None,
         hook_engine: HookEngine | None = None,
         mcp_instructions: list[tuple[str, str]] | None = None,
+        custom_system_prompt: str = "",
+        agent_loader: AgentLoader | None = None,
+        task_manager: TaskManager | None = None,
+        agent_id: str | None = None,
+        trace_id: str | None = None,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -251,6 +260,11 @@ class Agent:
         )
         self.hook_engine = hook_engine
         self.mcp_instructions = mcp_instructions or []
+        self.custom_system_prompt = custom_system_prompt
+        self.agent_loader = agent_loader
+        self.task_manager = task_manager
+        self.agent_id = agent_id
+        self.trace_id = trace_id
 
     def _notify(self, message: Message) -> None:
         if self.on_message is not None:
@@ -281,12 +295,18 @@ class Agent:
             if self.skill_loader is not None
             else []
         )
+        subagent_catalog = (
+            self.agent_loader.get_catalog()
+            if self.agent_loader is not None
+            else []
+        )
         stable = build_runtime_context(
             env,
             instructions=self.instructions,
             memory_prompt=memory_prompt,
             skill_catalog=catalog,
             mcp_instructions=self.mcp_instructions,
+            subagent_catalog=subagent_catalog,
         )
         if mode == "plan":
             stable = (
@@ -300,6 +320,7 @@ class Agent:
         turn: int,
         mode: AgentMode,
         initial_memory_prompt: str,
+        pending_notifications: Sequence[TaskNotification] = (),
     ) -> str:
         parts: list[str] = []
         if mode == "plan" and turn > 1:
@@ -321,6 +342,16 @@ class Agent:
                 "## Deferred Tools (use tool_search to load)\n"
                 + ", ".join(deferred)
             )
+
+        if pending_notifications:
+            notification_text = format_task_notifications(
+                pending_notifications
+            )
+            if notification_text:
+                parts.append(
+                    "## Background SubAgent Notifications\n"
+                    + notification_text
+                )
 
         if not parts:
             return ""
@@ -819,13 +850,26 @@ class Agent:
             or EFFORT_MAX_ITERATIONS[effort]
         )
         if self.use_structured_prompt:
-            effective_prompt = build_system_prompt(custom_prompt=system_prompt)
+            custom_prompt = "\n\n".join(
+                part
+                for part in (system_prompt, self.custom_system_prompt)
+                if part.strip()
+            )
+            effective_prompt = build_system_prompt(
+                custom_prompt=custom_prompt
+            )
         else:
             effective_prompt = system_prompt
+            if self.custom_system_prompt.strip():
+                effective_prompt = (
+                    f"{effective_prompt}\n\n{self.custom_system_prompt}"
+                    if effective_prompt
+                    else self.custom_system_prompt
+                )
             if effective_mode == "plan":
                 effective_prompt = (
-                    f"{system_prompt}\n\n{PLAN_MODE_PROMPT}"
-                    if system_prompt
+                    f"{effective_prompt}\n\n{PLAN_MODE_PROMPT}"
+                    if effective_prompt
                     else PLAN_MODE_PROMPT
                 )
 
@@ -871,6 +915,37 @@ class Agent:
                     stop_reason="max_iterations",
                 )
                 return
+
+            pending_notifications: list[TaskNotification] = []
+            if self.task_manager is not None:
+                pending_notifications = (
+                    self.task_manager.drain_notifications()
+                )
+                for notification in pending_notifications:
+                    task = self.task_manager.get(notification.task_id)
+                    event_type = {
+                        "completed": "completed",
+                        "failed": "failed",
+                        "cancelled": "cancelled",
+                    }.get(notification.status, "started")
+                    yield AgentSubAgentEvent(
+                        event_type=event_type,  # type: ignore[arg-type]
+                        agent_id=(
+                            task.agent_id
+                            if task is not None
+                            else notification.task_id
+                        ),
+                        agent_type=notification.agent_type,
+                        description=notification.description,
+                        task_id=notification.task_id,
+                        summary=notification.summary,
+                        turns=notification.turns,
+                        elapsed=notification.elapsed,
+                        worktree_path=notification.worktree_path,
+                        worktree_branch=notification.worktree_branch,
+                        is_error=notification.status
+                        in ("failed", "cancelled"),
+                    )
 
             turn += 1
 
@@ -950,11 +1025,24 @@ class Agent:
                     turn,
                     effective_mode,
                     initial_memory_prompt,
+                    pending_notifications,
                 )
                 api_messages = self._inject_tail_reminder(
                     api_messages,
                     dynamic_reminder,
                 )
+            elif pending_notifications:
+                notification_text = format_task_notifications(
+                    pending_notifications
+                )
+                if notification_text:
+                    api_messages = self._inject_tail_reminder(
+                        api_messages,
+                        wrap_system_reminder(
+                            "## Background SubAgent Notifications\n"
+                            + notification_text
+                        ),
+                    )
             if hook_prompts:
                 hook_reminder = wrap_system_reminder(
                     "## Hook Reminders\n\n" + "\n\n".join(hook_prompts)

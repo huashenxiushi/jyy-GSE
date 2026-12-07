@@ -7,7 +7,10 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 
-from assistant.core.hooks.executors import execute_action
+from assistant.core.hooks.executors import (
+    HookAgentRunner,
+    execute_action,
+)
 from assistant.core.hooks.models import (
     Hook,
     HookContext,
@@ -25,9 +28,12 @@ class HookEngine:
         self,
         hooks: list[Hook] | None = None,
         work_dir: Path | None = None,
+        *,
+        agent_runner: HookAgentRunner | None = None,
     ) -> None:
         self.hooks: list[Hook] = list(hooks or ())
         self.work_dir = work_dir
+        self.agent_runner = agent_runner
         self._prompt_messages: list[str] = []
         self._notifications: list[HookNotification] = []
         self._background_tasks: set[asyncio.Task[None]] = set()
@@ -70,7 +76,11 @@ class HookEngine:
         ctx: HookContext,
     ) -> HookNotification:
         try:
-            result = await execute_action(hook.action, ctx)
+            result = await execute_action(
+                hook.action,
+                ctx,
+                agent_runner=self.agent_runner,
+            )
             if hook.action.type == "prompt" and result.success:
                 self._prompt_messages.append(result.output)
             if not result.success:
@@ -128,7 +138,11 @@ class HookEngine:
         for hook in matched:
             hook.mark_executed()
             try:
-                result = await execute_action(hook.action, ctx)
+                result = await execute_action(
+                    hook.action,
+                    ctx,
+                    agent_runner=self.agent_runner,
+                )
             except Exception as exc:  # noqa: BLE001 - Hook 失败绝不外抛
                 logger.warning("Hook '%s' 执行异常: %s", hook.id, exc)
                 notifications.append(
@@ -194,6 +208,7 @@ class HookEngine:
         return HookEngine(
             hooks=[replace(hook, executed=False) for hook in self.hooks],
             work_dir=self.work_dir,
+            agent_runner=None,
         )
 
     async def aclose(self) -> None:

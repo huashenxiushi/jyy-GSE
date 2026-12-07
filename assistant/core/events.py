@@ -182,6 +182,23 @@ class AgentHookNotification:
     rejected: bool = False
 
 
+@dataclass(frozen=True)
+class AgentSubAgentEvent:
+    """SubAgent 生命周期事件（开始 / 完成 / 失败 / 取消）。"""
+
+    event_type: Literal["started", "completed", "failed", "cancelled"]
+    agent_id: str
+    agent_type: str
+    description: str
+    task_id: str = ""
+    summary: str = ""
+    turns: int = 0
+    elapsed: float = 0.0
+    worktree_path: str = ""
+    worktree_branch: str = ""
+    is_error: bool = False
+
+
 # ---------------------------------------------------------------------------
 # 人在回路（HITL）审批事件
 # ---------------------------------------------------------------------------
@@ -223,5 +240,6 @@ AgentEvent = (
     | AgentError
     | AgentCompactNotification
     | AgentHookNotification
+    | AgentSubAgentEvent
     | AgentPermissionRequest
 )

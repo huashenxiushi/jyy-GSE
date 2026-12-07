@@ -9,6 +9,7 @@ from assistant.core.hooks.conditions import (
 from assistant.core.hooks.engine import HookEngine
 from assistant.core.hooks.events import LifecycleEvent
 from assistant.core.hooks.executors import (
+    HookAgentRunner,
     execute_action,
     execute_agent,
     execute_command,
@@ -40,6 +41,7 @@ __all__ = [
     "HookContext",
     "HookEngine",
     "HookNotification",
+    "HookAgentRunner",
     "LifecycleEvent",
     "ToolRejectedError",
     "execute_action",

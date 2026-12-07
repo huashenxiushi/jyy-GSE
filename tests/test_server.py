@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 import time
+from pathlib import Path
 from typing import AsyncGenerator
 
 import pytest
 from fastapi.testclient import TestClient
 
+from assistant.core.agents import TaskManager
 from assistant.core.client import LLMClient
 from assistant.core.config import AppConfig, ProviderConfig
 from assistant.core.conversation import Message
@@ -253,7 +257,8 @@ def test_ws_chat_streams_and_persists_history(build_client):
             assert websocket.receive_json() == {"type": "thinking_delta", "text": "先想一想"}
             assert websocket.receive_json() == {"type": "text_delta", "text": "你好"}
             assert websocket.receive_json() == {"type": "text_delta", "text": "呀"}
-            assert websocket.receive_json() == {
+            turn_event = websocket.receive_json()
+            assert {k: v for k, v in turn_event.items() if k != "speed"} == {
                 "type": "turn_complete",
                 "turn": 1,
                 "usage": {
@@ -263,9 +268,11 @@ def test_ws_chat_streams_and_persists_history(build_client):
                     "cache_creation_tokens": 0,
                 },
             }
+            assert turn_event["speed"]["output_tokens"] == 5
             done = websocket.receive_json()
 
-        assert done == done_payload(3, 5, 1)
+        assert {k: v for k, v in done.items() if k != "speed"} == done_payload(3, 5, 1)
+        assert done["speed"]["output_tokens"] == 5
         history = client.get("/api/history").json()["messages"]
         assert history == [
             {"role": "user", "content": "hi", "thinking": None},
@@ -383,6 +390,7 @@ def test_tools_endpoint_lists_builtin_tools(build_client):
             "search_knowledge",
             "reindex_knowledge",
             "tool_search",
+            "agent",
         }
 
         read_tool = next(tool for tool in data["tools"] if tool["name"] == "read_file")
@@ -436,7 +444,7 @@ def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
             "tool_id": "call_1",
             "tool_name": "read_file",
         }
-        assert events[1] == {
+        assert {k: v for k, v in events[1].items() if k != "speed"} == {
             "type": "turn_complete",
             "turn": 1,
             "usage": {
@@ -446,12 +454,14 @@ def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
                 "cache_creation_tokens": 0,
             },
         }
+        assert events[1]["speed"]["output_tokens"] == 4
         assert events[2]["arguments"] == {"file_path": "note.txt"}
         assert events[3]["is_error"] is False
         assert "hello from file" in events[3]["output"]
         assert "elapsed" in events[3]
         assert events[4] == {"type": "text_delta", "text": "文件内容是 hello from file。"}
-        assert events[6] == done_payload(30, 12, 2)
+        assert {k: v for k, v in events[6].items() if k != "speed"} == done_payload(30, 12, 2)
+        assert events[6]["speed"]["output_tokens"] == 12
 
         history = client.get("/api/history").json()["messages"]
         assert history[0] == {"role": "user", "content": "读一下 note.txt", "thinking": None}
@@ -476,9 +486,9 @@ def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
 
         fake = clients[0]
         assert fake.tools_passed[0] is not None
-        assert len(fake.tools_passed[0]) == 11
+        assert len(fake.tools_passed[0]) == 12
         assert fake.tools_passed[1] is not None
-        assert len(fake.tools_passed[1]) == 11
+        assert len(fake.tools_passed[1]) == 12
         second_round_messages = fake.calls[1]
         assert any(
             message.get("role") == "tool"
@@ -547,7 +557,8 @@ def test_ws_multi_turn_react_chain(build_client, tmp_path):
         assert types.count("tool_use") == 2
         assert types.count("tool_result") == 2
         assert types.count("turn_complete") == 3
-        assert events[-1] == done_payload(60, 9, 3)
+        assert {k: v for k, v in events[-1].items() if k != "speed"} == done_payload(60, 9, 3)
+        assert events[-1]["speed"]["output_tokens"] == 9
 
         history = client.get("/api/history").json()["messages"]
         assert [message["role"] for message in history] == [
@@ -562,7 +573,7 @@ def test_ws_multi_turn_react_chain(build_client, tmp_path):
 
         fake = clients[0]
         assert len(fake.calls) == 3
-        assert all(tools is not None and len(tools) == 11 for tools in fake.tools_passed)
+        assert all(tools is not None and len(tools) == 12 for tools in fake.tools_passed)
 
 
 def test_state_active_events_clear_after_committed_turn(build_client, tmp_path):
@@ -680,6 +691,7 @@ def test_mode_switch_plan_limits_tools(build_client):
             "search_knowledge",
             "reindex_knowledge",
             "tool_search",
+            "agent",
         }
 
         assert client.post("/api/mode", json={"mode": "default"}).json() == {
@@ -1572,6 +1584,30 @@ def test_state_changing_command_returns_409_while_generating(build_client):
             assert mcp_allowed.status_code == 200
             assert mcp_allowed.json()["command_name"] == "mcp"
 
+            tasks_allowed = client.post(
+                "/api/command",
+                json={"input": "/tasks"},
+            )
+            assert tasks_allowed.status_code == 200
+            assert tasks_allowed.json()["command_name"] == "tasks"
+
+            worktree_allowed = client.post(
+                "/api/command",
+                json={"input": "/worktree list"},
+            )
+            assert worktree_allowed.status_code == 200
+            assert (
+                worktree_allowed.json()["command_name"] == "worktree"
+            )
+
+            assert (
+                client.post(
+                    "/api/command",
+                    json={"input": "/tasks cancel"},
+                ).status_code
+                == 409
+            )
+
             help_resp = client.post(
                 "/api/command",
                 json={"input": "/help plan"},
@@ -1873,3 +1909,554 @@ def test_session_transitions_reset_discovered_mcp_tools(build_client):
         registry.mark_discovered("mcp__demo__ping")
         client.post("/api/command", json={"input": "/clear"})
         assert registry.is_discovered("mcp__demo__ping") is False
+
+
+# ---------------------------------------------------------------------------
+# Step 11B：SubAgent / Worktree 命令、REST 与 Hook agent 集成
+# ---------------------------------------------------------------------------
+
+GIT_AVAILABLE = shutil.which("git") is not None
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+
+
+def _init_git_repo(repo: Path) -> None:
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / ".gitignore").write_text(".assistant/\n", encoding="utf-8")
+    (repo / "shared.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+
+
+def _write_agent_hook(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "hooks.yaml").write_text(
+        "hooks:\n"
+        "  - id: agent-note\n"
+        "    event: turn_start\n"
+        "    action:\n"
+        "      type: agent\n"
+        "      prompt: 请只读总结当前任务\n"
+        "      timeout: 10\n",
+        encoding="utf-8",
+    )
+
+
+def test_agents_endpoint_lists_builtin_roles(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        data = client.get("/api/agents").json()
+        agents = {item["name"]: item for item in data["agents"]}
+        assert {
+            "explore",
+            "plan",
+            "general-purpose",
+            "worker",
+        } <= set(agents)
+
+        worker = agents["worker"]
+        assert worker["source"] == "builtin"
+        assert worker["isolation"] == "worktree"
+        assert worker["permission_mode"] == "accept_edits"
+        assert worker["max_turns"] == 20
+        assert worker["tools"] is None
+
+        explore = agents["explore"]
+        assert explore["permission_mode"] == "plan"
+        assert explore["tools"] == [
+            "read_file",
+            "glob",
+            "grep",
+            "search_knowledge",
+        ]
+
+
+def test_tasks_rest_endpoints_and_command(build_client):
+    manager = TaskManager()
+
+    async def prepare() -> str:
+        async def work() -> str:
+            return "后台完成"
+
+        task = manager.spawn(
+            work,
+            agent_id="agent-1",
+            trace_id="trace-1",
+            agent_type="explore",
+            description="后台探索",
+        )
+        await asyncio.sleep(0.02)
+        return task.task_id
+
+    task_id = asyncio.run(prepare())
+    app, _ = build_client(task_manager=manager)
+    with TestClient(app) as client:
+        app.state.trace_manager.start_record(
+            trace_id="trace-1",
+            agent_id="agent-1",
+            agent_type="explore",
+            description="后台探索",
+            mode="plan",
+        )
+
+        payload = client.get("/api/tasks").json()
+        assert [task["task_id"] for task in payload["tasks"]] == [task_id]
+        assert payload["tasks"][0]["status"] == "completed"
+        assert payload["tasks"][0]["agent_type"] == "explore"
+        assert payload["traces"][0]["agent_id"] == "agent-1"
+        assert payload["traces"][0]["status"] == "running"
+
+        listed = client.post(
+            "/api/command",
+            json={"input": "/tasks"},
+        ).json()
+        assert listed["is_error"] is False
+        text = "\n".join(listed["system_messages"])
+        assert "## 后台 SubAgent 任务" in text
+        assert "## 最近 Trace" in text
+        assert task_id in text
+        assert "agent-1" in text
+
+        cancelled = client.post(f"/api/tasks/{task_id}/cancel")
+        assert cancelled.status_code == 200
+        assert cancelled.json()["cancelled"] is False
+        assert cancelled.json()["status"] == "completed"
+
+        assert client.post("/api/tasks/missing/cancel").status_code == 404
+
+        cancel_cmd = client.post(
+            "/api/command",
+            json={"input": f"/tasks cancel {task_id}"},
+        ).json()
+        assert cancel_cmd["is_error"] is False
+        assert any(
+            "无需取消" in message
+            for message in cancel_cmd["system_messages"]
+        )
+
+
+@pytest.mark.skipif(not GIT_AVAILABLE, reason="需要安装 git")
+def test_worktree_command_and_rest_endpoints(build_client, tmp_path):
+    _init_git_repo(tmp_path)
+    app, _ = build_client()
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/command",
+            json={"input": "/worktree create demo"},
+        ).json()
+        assert created["is_error"] is False
+        assert created["state_changed"] is True
+        assert any(
+            "已创建 Worktree" in message
+            for message in created["system_messages"]
+        )
+
+        listing = client.get("/api/worktrees").json()["worktrees"]
+        assert [item["slug"] for item in listing] == ["demo"]
+        info = listing[0]
+        assert info["branch"] == "worktree-demo"
+        assert info["changes"]["has_changes"] is False
+        assert Path(info["path"]).is_dir()
+
+        listed = client.post(
+            "/api/command",
+            json={"input": "/worktree list"},
+        ).json()
+        assert any(
+            "demo" in message
+            for message in listed["system_messages"]
+        )
+
+        (Path(info["path"]) / "shared.txt").write_text(
+            "changed\n",
+            encoding="utf-8",
+        )
+        protected = client.post(
+            "/api/worktrees/demo/remove",
+            json={"force": False},
+        )
+        assert protected.status_code == 409
+
+        missing = client.post(
+            "/api/worktrees/missing/remove",
+            json={"force": False},
+        )
+        assert missing.status_code == 404
+
+        forced = client.post(
+            "/api/worktrees/demo/remove",
+            json={"force": True},
+        )
+        assert forced.status_code == 200
+        assert forced.json()["status"] == "removed"
+        assert client.get("/api/worktrees").json()["worktrees"] == []
+
+        multi = client.post(
+            "/api/command",
+            json={"input": "/worktree create feat/demo"},
+        ).json()
+        assert multi["is_error"] is False
+        listing = client.get("/api/worktrees").json()["worktrees"]
+        assert [item["slug"] for item in listing] == ["feat/demo"]
+
+        removed_multi = client.post(
+            "/api/worktrees/feat/demo/remove",
+            json={"force": False},
+        )
+        assert removed_multi.status_code == 200
+        assert removed_multi.json()["slug"] == "feat/demo"
+        assert client.get("/api/worktrees").json()["worktrees"] == []
+
+
+def test_subagent_tool_end_to_end_and_websocket_events(build_client):
+    responses = [
+        [
+            ToolCallComplete(
+                "call_agent",
+                "agent",
+                {
+                    "prompt": "探索代码结构",
+                    "subagent_type": "explore",
+                    "description": "探索",
+                },
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="子 Agent 调研结果"), StreamEnd()],
+        [TextDelta(text="主 Agent 总结"), StreamEnd()],
+    ]
+    app, _ = build_client(responses=responses)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "调研一下"})
+            events = receive_until_done(websocket)
+
+        subagent_events = [
+            event for event in events if event["type"] == "subagent_event"
+        ]
+        assert len(subagent_events) == 2
+        assert {
+            event["event_type"] for event in subagent_events
+        } == {"started", "completed"}
+        assert all(
+            event["agent_type"] == "explore"
+            for event in subagent_events
+        )
+        assert all(
+            event["is_error"] is False
+            for event in subagent_events
+        )
+
+        result = next(
+            event for event in events if event["type"] == "tool_result"
+        )
+        assert result["is_error"] is False
+        assert "子 Agent 调研结果" in result["output"]
+
+        text = "".join(
+            event["text"]
+            for event in events
+            if event["type"] == "text_delta"
+        )
+        assert "主 Agent 总结" in text
+
+
+def test_hook_agent_action_runs_and_survives_reload(
+    build_client,
+    tmp_path,
+):
+    hooks_dir = tmp_path / "hooks"
+    _write_agent_hook(hooks_dir)
+    responses = [
+        [TextDelta(text="HOOK-ONE"), StreamEnd()],
+        [TextDelta(text="主回答一"), StreamEnd()],
+        [TextDelta(text="HOOK-TWO"), StreamEnd()],
+        [TextDelta(text="主回答二"), StreamEnd()],
+    ]
+    app, _ = build_client(responses=responses, hooks_dir=hooks_dir)
+
+    with TestClient(app) as client:
+        hooks = client.get("/api/hooks").json()["hooks"]
+        assert [hook["action_type"] for hook in hooks] == ["agent"]
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "第一问"})
+            events = receive_until_done(websocket)
+
+        notes = [
+            event
+            for event in events
+            if event["type"] == "hook_notification"
+        ]
+        assert len(notes) == 1
+        assert notes[0]["success"] is True
+        assert "HOOK-ONE" in notes[0]["output"]
+        first_text = "".join(
+            event["text"]
+            for event in events
+            if event["type"] == "text_delta"
+        )
+        assert "主回答一" in first_text
+
+        reloaded = client.post(
+            "/api/command",
+            json={"input": "/hooks reload"},
+        ).json()
+        assert reloaded["is_error"] is False
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "第二问"})
+            events = receive_until_done(websocket)
+
+        notes = [
+            event
+            for event in events
+            if event["type"] == "hook_notification"
+        ]
+        assert len(notes) == 1
+        assert notes[0]["success"] is True
+        assert "HOOK-TWO" in notes[0]["output"]
+        second_text = "".join(
+            event["text"]
+            for event in events
+            if event["type"] == "text_delta"
+        )
+        assert "主回答二" in second_text
+
+
+def test_hook_agent_auto_denies_permission_request(build_client, tmp_path):
+    hooks_dir = tmp_path / "hooks"
+    _write_agent_hook(hooks_dir)
+    outside = Path(tmp_path.anchor) / "gse-hook-outside.txt"
+    responses = [
+        [
+            ToolCallComplete(
+                "read_outside",
+                "read_file",
+                {"file_path": str(outside)},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="HOOK-DENIED-OK"), StreamEnd()],
+        [TextDelta(text="主回答"), StreamEnd()],
+    ]
+    app, clients = build_client(
+        responses=responses,
+        hooks_dir=hooks_dir,
+    )
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json(
+                {"type": "chat", "content": "触发只读 Hook"}
+            )
+            events = receive_until_done(websocket)
+
+        notes = [
+            event
+            for event in events
+            if event["type"] == "hook_notification"
+        ]
+        assert len(notes) == 1
+        assert notes[0]["success"] is True
+        assert "HOOK-DENIED-OK" in notes[0]["output"]
+
+        fake = clients[0]
+        assert "只读子 Agent" in fake.system_prompts[0]
+        assert "不要修改任何文件" in fake.system_prompts[0]
+
+        denied_context = "\n".join(
+            str(message.get("content", ""))
+            for message in fake.calls[1]
+        )
+        assert "Hook 只读子 Agent 不支持交互审批" in denied_context
+
+
+def test_create_session_reuses_empty_current_session(build_client):
+    app, _ = build_client(
+        responses=[[TextDelta(text="你好！"), StreamEnd(input_tokens=5, output_tokens=4)]]
+    )
+    with TestClient(app) as client:
+        initial_id = client.get("/api/state").json()["session_id"]
+
+        # 当前会话没有任何消息时，多次点击新会话应保持原会话不重复创建
+        first_reuse = client.post("/api/sessions").json()
+        assert first_reuse == {"session_id": initial_id, "reused": True}
+
+        cmd_reuse = client.post(
+            "/api/command", json={"input": "/session new"}
+        ).json()
+        assert cmd_reuse["is_error"] is False
+        assert client.get("/api/state").json()["session_id"] == initial_id
+        assert len(client.get("/api/sessions").json()["sessions"]) == 1
+
+        # 发送一条消息后，再次新建应创建全新会话
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "第一句"})
+            receive_until_done(websocket)
+
+        created = client.post("/api/sessions").json()
+        assert created["reused"] is False
+        assert created["session_id"] != initial_id
+        assert len(client.get("/api/sessions").json()["sessions"]) == 2
+
+        # 切回旧会话再点新建时，直接复用已存在的空闲空会话，不再多建第 3 个
+        assert client.post(f"/api/sessions/{initial_id}/load").status_code == 200
+        reused_existing = client.post("/api/sessions").json()
+        assert reused_existing == {
+            "session_id": created["session_id"],
+            "reused": True,
+        }
+        assert len(client.get("/api/sessions").json()["sessions"]) == 2
+
+
+def test_delete_session_endpoint_and_command(build_client):
+    app, _ = build_client(
+        responses=[
+            [TextDelta(text="回答一"), StreamEnd(input_tokens=5, output_tokens=5)],
+            [TextDelta(text="回答二"), StreamEnd(input_tokens=5, output_tokens=5)],
+        ]
+    )
+    with TestClient(app) as client:
+        first_id = client.get("/api/state").json()["session_id"]
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "会话一"})
+            receive_until_done(websocket)
+
+        second_id = client.post("/api/sessions").json()["session_id"]
+        assert second_id != first_id
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "会话二"})
+            receive_until_done(websocket)
+
+        # 删除不存在的会话返回 404
+        assert client.delete("/api/sessions/non-existent").status_code == 404
+
+        # 删除当前会话（second_id）：自动切回剩余会话（first_id）并加载其历史
+        deleted_cur = client.delete(f"/api/sessions/{second_id}")
+        assert deleted_cur.status_code == 200
+        body = deleted_cur.json()
+        assert body["deleted"] == second_id
+        assert body["switched"] is True
+        assert body["current"] == first_id
+        assert body["messages"][0]["content"] == "会话一"
+
+        # 剩余仅 first_id 时，再通过 /session delete 删除当前会话，自动创建新空会话
+        cmd_res = client.post(
+            "/api/command", json={"input": "/session delete"}
+        ).json()
+        assert cmd_res["is_error"] is False
+        new_id = client.get("/api/state").json()["session_id"]
+        assert new_id not in {first_id, second_id}
+        assert client.get("/api/state").json()["messages"] == []
+        sessions = client.get("/api/sessions").json()["sessions"]
+        assert [s["session_id"] for s in sessions] == [new_id]
+
+
+def test_ws_reports_tokens_per_sec_in_turn_complete_and_done(build_client):
+    app, _ = build_client(
+        events=[
+            TextDelta(text="第一段"),
+            TextDelta(text="第二段"),
+            StreamEnd(input_tokens=12, output_tokens=24),
+        ],
+        delay=0.04,
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "测速"})
+            events = receive_until_done(websocket)
+
+        turn_evt = next(
+            event for event in events if event["type"] == "turn_complete"
+        )
+        done_evt = next(event for event in events if event["type"] == "done")
+
+        assert turn_evt["speed"]["output_tokens"] == 24
+        assert turn_evt["speed"]["elapsed"] > 0
+        assert turn_evt["speed"]["tokens_per_sec"] > 0
+
+        assert done_evt["speed"]["output_tokens"] == 24
+        assert done_evt["speed"]["elapsed"] > 0
+        assert done_evt["speed"]["tokens_per_sec"] > 0
+
+        state = client.get("/api/state").json()
+        assert state["last_speed"]["output_tokens"] == 24
+        assert state["last_speed"]["tokens_per_sec"] > 0
+
+
+def test_switch_session_while_model_is_generating(build_client):
+    slow_a = [TextDelta(text=f"A{i}") for i in range(12)] + [
+        StreamEnd(input_tokens=10, output_tokens=12)
+    ]
+    fast_b = [TextDelta(text="B回复"), StreamEnd(input_tokens=5, output_tokens=3)]
+    app, _ = build_client(responses=[slow_a, fast_b], delay=0.04)
+
+    with TestClient(app) as client:
+        session_a = client.get("/api/state").json()["session_id"]
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "慢问题A"})
+            first = websocket.receive_json()
+            assert first["type"] == "text_delta"
+
+            # 会话 A 仍在生成期间，直接新建/切到会话 B 不再报 409
+            created = client.post("/api/sessions")
+            assert created.status_code == 200
+            session_b = created.json()["session_id"]
+            assert session_b != session_a
+
+            # 此时 state 显示会话 B 未在运行，但 running_sessions 含 session_a
+            state_b = client.get("/api/state").json()
+            assert state_b["session_id"] == session_b
+            assert state_b["running"] is False
+            assert session_a in state_b["running_sessions"]
+
+            # 删除仍在后台运行的 session_a 仍受 409 保护
+            assert client.delete(f"/api/sessions/{session_a}").status_code == 409
+
+            # 在会话 B 中可以正常发消息并拿到回复，不与 A 串台
+            websocket.send_json({"type": "chat", "content": "快问题B"})
+            events_b = []
+            while True:
+                msg = websocket.receive_json()
+                events_b.append(msg)
+                if msg["type"] == "done":
+                    break
+            text_b = "".join(
+                evt["text"] for evt in events_b if evt["type"] == "text_delta"
+            )
+            assert text_b == "B回复"
+
+            # 等待后台会话 A 完成，切回 A 校验完整持久化历史
+            deadline = time.time() + 4
+            while time.time() < deadline:
+                sessions_info = client.get("/api/sessions").json()
+                if session_a not in sessions_info["running_sessions"]:
+                    break
+                time.sleep(0.05)
+
+            loaded_a = client.post(f"/api/sessions/{session_a}/load").json()
+            assert loaded_a["session_id"] == session_a
+            assert loaded_a["running"] is False
+            assert [m["role"] for m in loaded_a["messages"]] == [
+                "user",
+                "assistant",
+            ]
+            assert loaded_a["messages"][1]["content"] == "".join(
+                f"A{i}" for i in range(12)
+            )

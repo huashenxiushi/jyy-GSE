@@ -10,6 +10,7 @@ import pytest
 
 from assistant.core.hooks import (
     Action,
+    ActionResult,
     ConditionParseError,
     HookContext,
     HookEngine,
@@ -407,6 +408,74 @@ async def test_execute_agent_is_stub():
     assert "not yet implemented" in result.output
 
 
+async def test_execute_agent_with_runner_success_timeout_and_exception():
+    async def runner(prompt, ctx, timeout):
+        return ActionResult(output=f"runner:{prompt}", success=True)
+
+    context = HookContext(tool_name="read_file")
+    result = await execute_action(
+        Action(type="agent", prompt="inspect $TOOL_NAME", timeout=1),
+        context,
+        agent_runner=runner,
+    )
+    assert result.success is True
+    assert result.output == "runner:inspect read_file"
+
+    async def slow_runner(prompt, ctx, timeout):
+        await asyncio.sleep(0.2)
+        return ActionResult(output="late", success=True)
+
+    timed_out = await execute_action(
+        Action(type="agent", prompt="slow", timeout=0.05),
+        context,
+        agent_runner=slow_runner,
+    )
+    assert timed_out.success is False
+    assert "timed out" in timed_out.output
+
+    async def boom_runner(prompt, ctx, timeout):
+        raise RuntimeError("agent boom")
+
+    failed = await execute_action(
+        Action(type="agent", prompt="boom", timeout=1),
+        context,
+        agent_runner=boom_runner,
+    )
+    assert failed.success is False
+    assert "agent boom" in failed.output
+
+
+async def test_engine_agent_runner_pre_tool_reject_and_fork_isolation():
+    async def deny_runner(prompt, ctx, timeout):
+        return ActionResult(output="agent says no", success=False)
+
+    engine = HookEngine(
+        load_hooks(
+            [
+                {
+                    "id": "agent-gate",
+                    "event": "pre_tool_use",
+                    "reject": True,
+                    "action": {"type": "agent", "prompt": "check"},
+                }
+            ]
+        ),
+        agent_runner=deny_runner,
+    )
+
+    error, notifications = await engine.run_pre_tool_hooks(
+        HookContext(tool_name="run_shell")
+    )
+    assert isinstance(error, ToolRejectedError)
+    assert error.hook_id == "agent-gate"
+    assert notifications[0].rejected is True
+
+    fork = engine.fork_isolated()
+    assert fork.agent_runner is None
+    await engine.aclose()
+    await fork.aclose()
+
+
 # ---------------------------------------------------------------------------
 # HookEngine
 # ---------------------------------------------------------------------------
@@ -564,7 +633,7 @@ async def test_engine_async_hook_background_and_aclose():
 
 
 async def test_engine_hook_exception_never_propagates(monkeypatch):
-    async def boom(action, ctx):
+    async def boom(action, ctx, *, agent_runner=None):
         raise RuntimeError("hook boom")
 
     monkeypatch.setattr(engine_module, "execute_action", boom)

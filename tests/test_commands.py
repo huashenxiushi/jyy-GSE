@@ -34,6 +34,9 @@ class FakeController:
         self.sent: list[str] = []
         self.created = False
         self.loaded: list[str] = []
+        self.deleted_sessions: list[str] = []
+        self.cancelled_tasks: list[str] = []
+        self.worktree_calls: list[tuple[str, str]] = []
 
     async def emit_system_message(self, text: str) -> None:
         self.system_messages.append(text)
@@ -64,8 +67,26 @@ class FakeController:
         self.loaded.append(session_id)
         return f"loaded:{session_id}"
 
+    async def delete_session_by_id(self, session_id: str = "") -> str:
+        self.deleted_sessions.append(session_id)
+        return f"deleted:{session_id or 'current'}"
+
     async def get_status_text(self) -> str:
         return "STATUS"
+
+    async def list_tasks_text(self) -> str:
+        return "TASKS"
+
+    async def cancel_task_by_id(self, task_id: str) -> str:
+        self.cancelled_tasks.append(task_id)
+        return f"cancelled:{task_id}"
+
+    async def list_worktrees_text(self) -> str:
+        return "WORKTREES"
+
+    async def manage_worktree(self, action: str, args: str) -> str:
+        self.worktree_calls.append((action, args))
+        return f"WT:{action}:{args}"
 
     async def get_memory_text(self) -> str:
         return "MEMORY"
@@ -385,6 +406,16 @@ async def test_plan_do_compact_clear_and_session_commands():
     assert loaded_controller.loaded == ["abc"]
     assert "loaded:abc" in loaded_controller.system_messages[0]
 
+    deleted_cur, del_cur_ctrl = await _dispatch("/session delete")
+    assert del_cur_ctrl.deleted_sessions == [""]
+    assert deleted_cur.state_changed is True
+    assert "deleted:current" in del_cur_ctrl.system_messages[0]
+
+    deleted_id, del_id_ctrl = await _dispatch("/session delete abc")
+    assert del_id_ctrl.deleted_sessions == ["abc"]
+    assert deleted_id.state_changed is True
+    assert "deleted:abc" in del_id_ctrl.system_messages[0]
+
     invalid, invalid_controller = await _dispatch("/session wat")
     assert invalid.is_error is True
     assert "用法" in invalid_controller.system_messages[0]
@@ -454,6 +485,54 @@ async def test_mcp_command_status_reload_and_invalid_argument():
     invalid, invalid_controller = await _dispatch("/mcp bad")
     assert invalid.is_error is True
     assert "用法" in invalid_controller.system_messages[0]
+
+
+async def test_tasks_command_list_cancel_and_validation():
+    _result, controller = await _dispatch("/tasks")
+    assert controller.system_messages == ["TASKS"]
+
+    cancelled, cancel_controller = await _dispatch("/tasks cancel task-1")
+    assert cancel_controller.cancelled_tasks == ["task-1"]
+    assert cancel_controller.system_messages == ["cancelled:task-1"]
+    assert cancelled.is_error is False
+
+    for text in ("/tasks cancel", "/tasks unknown"):
+        result, ctrl = await _dispatch(text)
+        assert result.is_error is True
+        assert "用法" in ctrl.system_messages[0]
+
+
+async def test_worktree_command_list_create_remove_and_validation():
+    _result, controller = await _dispatch("/worktree")
+    assert controller.system_messages == ["WORKTREES"]
+
+    _result, alias_controller = await _dispatch("/wt list")
+    assert alias_controller.system_messages == ["WORKTREES"]
+
+    created, create_controller = await _dispatch(
+        "/worktree create feat/demo"
+    )
+    assert create_controller.worktree_calls == [("create", "feat/demo")]
+    assert created.state_changed is True
+    assert create_controller.system_messages == ["WT:create:feat/demo"]
+
+    removed, remove_controller = await _dispatch(
+        "/worktree remove feat/demo --force"
+    )
+    assert remove_controller.worktree_calls == [
+        ("remove", "feat/demo --force")
+    ]
+    assert removed.state_changed is True
+
+    for text in (
+        "/worktree create",
+        "/worktree remove",
+        "/worktree remove a b",
+        "/worktree wat",
+    ):
+        result, ctrl = await _dispatch(text)
+        assert result.is_error is True
+        assert "用法" in ctrl.system_messages[0]
 
 
 async def test_unknown_and_empty_command_errors():

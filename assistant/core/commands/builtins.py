@@ -120,7 +120,17 @@ async def _session(ctx: CommandContext) -> None:
         await ctx.controller.emit_system_message(message)
         return
 
-    raise CommandError("用法: /session [list|new|load <session_id>]")
+    if lowered == "delete" or lowered.startswith("delete "):
+        parts = args.split(maxsplit=1)
+        session_id = parts[1].strip() if len(parts) > 1 else ""
+        message = await ctx.controller.delete_session_by_id(session_id)
+        ctx.controller.mark_state_changed()
+        await ctx.controller.emit_system_message(message)
+        return
+
+    raise CommandError(
+        "用法: /session [list|new|load <session_id>|delete [session_id]]"
+    )
 
 
 async def _memory(ctx: CommandContext) -> None:
@@ -149,6 +159,67 @@ async def _status(ctx: CommandContext) -> None:
     await ctx.controller.emit_system_message(
         await ctx.controller.get_status_text()
     )
+
+
+WORKTREE_USAGE = (
+    "用法: /worktree [list|create <slug>|remove <slug> [--force]]"
+)
+
+
+async def _tasks(ctx: CommandContext) -> None:
+    args = ctx.args.strip()
+    if not args:
+        await ctx.controller.emit_system_message(
+            await ctx.controller.list_tasks_text()
+        )
+        return
+
+    parts = args.split()
+    if len(parts) == 2 and parts[0].lower() == "cancel":
+        await ctx.controller.emit_system_message(
+            await ctx.controller.cancel_task_by_id(parts[1])
+        )
+        return
+
+    raise CommandError("用法: /tasks [cancel <task_id>]")
+
+
+async def _worktree(ctx: CommandContext) -> None:
+    args = ctx.args.strip()
+    if not args or args.lower() == "list":
+        await ctx.controller.emit_system_message(
+            await ctx.controller.list_worktrees_text()
+        )
+        return
+
+    action, _, remainder = args.partition(" ")
+    action = action.lower()
+    remainder = remainder.strip()
+
+    if action == "create":
+        if len(remainder.split()) != 1:
+            raise CommandError("用法: /worktree create <slug>")
+        message = await ctx.controller.manage_worktree("create", remainder)
+    elif action == "remove":
+        tokens = remainder.split()
+        valid = (
+            len(tokens) == 1
+            and not tokens[0].startswith("-")
+        ) or (
+            len(tokens) == 2
+            and not tokens[0].startswith("-")
+            and tokens[1] == "--force"
+        )
+        if not valid:
+            raise CommandError(
+                "用法: /worktree remove <slug> [--force]"
+            )
+        message = await ctx.controller.manage_worktree("remove", remainder)
+    else:
+        raise CommandError(WORKTREE_USAGE)
+
+    ctx.controller.mark_state_changed()
+    await ctx.controller.emit_system_message(message)
 
 
 async def _skills(ctx: CommandContext) -> None:
@@ -269,11 +340,11 @@ BUILTIN_COMMANDS: tuple[Command, ...] = (
     ),
     Command(
         name="session",
-        description="列出、新建或加载历史会话。",
+        description="列出、新建、加载或删除历史会话。",
         type=CommandType.LOCAL_UI,
         handler=_session,
         aliases=("sessions",),
-        usage="/session [list|new|load <id>]",
+        usage="/session [list|new|load <id>|delete [id]]",
     ),
     Command(
         name="memory",
@@ -295,6 +366,23 @@ BUILTIN_COMMANDS: tuple[Command, ...] = (
         description="查看会话、模型、权限、上下文与用量状态。",
         type=CommandType.LOCAL,
         handler=_status,
+    ),
+    Command(
+        name="tasks",
+        description="列出后台 SubAgent 任务与最近 Trace；cancel 取消指定任务。",
+        type=CommandType.LOCAL,
+        handler=_tasks,
+        usage="/tasks [cancel <task_id>]",
+    ),
+    Command(
+        name="worktree",
+        description="列出、创建或移除受管 Git Worktree。",
+        type=CommandType.LOCAL,
+        handler=_worktree,
+        aliases=("wt",),
+        usage=(
+            "/worktree [list|create <slug>|remove <slug> [--force]]"
+        ),
     ),
     Command(
         name="skills",

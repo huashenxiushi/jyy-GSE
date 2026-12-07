@@ -21,12 +21,14 @@ from assistant.core.client import LLMClient
 from assistant.core.config import ProviderConfig
 from assistant.core.context import RecoveryState
 from assistant.core.conversation import ConversationManager
+from assistant.core.agents import AgentLoader, TaskManager
 from assistant.core.events import (
     AgentCompactNotification,
     AgentError,
     AgentHookNotification,
     AgentLoopComplete,
     AgentPermissionRequest,
+    AgentSubAgentEvent,
     AgentTextDelta,
     AgentToolCallStart,
     AgentToolResult,
@@ -1499,3 +1501,108 @@ def test_plan_mode_reveals_only_discovered_readonly_deferred(tmp_path):
     visible = _agent_schema_names(agent._active_schemas("plan"))
     assert "mcp__demo__read" in visible
     assert "mcp__demo__write" not in visible
+
+
+async def test_agent_injects_subagent_catalog_and_background_notifications(
+    tmp_path,
+):
+    loader = AgentLoader(
+        tmp_path,
+        user_agents_dir=tmp_path / "u",
+        project_agents_dir=tmp_path / "p",
+    )
+    manager = TaskManager()
+
+    async def background_work() -> str:
+        return "后台探索完成摘要"
+
+    manager.spawn(
+        background_work,
+        agent_id="child-1",
+        trace_id="trace-1",
+        agent_type="explore",
+        description="后台探索",
+    )
+    await asyncio.sleep(0.05)
+
+    client = ScriptedClient(
+        make_provider(),
+        [[TextDelta(text="主回复"), StreamEnd()]],
+    )
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        use_structured_prompt=True,
+        agent_loader=loader,
+        task_manager=manager,
+        work_dir=tmp_path,
+    )
+    conversation = make_conversation("你好")
+
+    events = await collect_events(agent, conversation)
+
+    first_message = client.calls[0][0]["content"]
+    assert "## Available SubAgents" in first_message
+    assert "- explore:" in first_message
+    assert "## Background SubAgent Notifications" in first_message
+    assert "后台探索完成摘要" in first_message
+
+    subagent_events = [
+        event for event in events if isinstance(event, AgentSubAgentEvent)
+    ]
+    assert len(subagent_events) == 1
+    assert subagent_events[0].event_type == "completed"
+    assert subagent_events[0].agent_id == "child-1"
+
+    assert [message.role for message in conversation.get_messages()] == [
+        "user",
+        "assistant",
+    ]
+
+
+async def test_unstructured_prompt_injects_background_notifications(tmp_path):
+    manager = TaskManager()
+
+    async def background_work() -> str:
+        return "非结构化后台摘要"
+
+    manager.spawn(
+        background_work,
+        agent_id="child-2",
+        trace_id="trace-2",
+        agent_type="explore",
+        description="后台探索",
+    )
+    await asyncio.sleep(0.05)
+
+    client = ScriptedClient(
+        make_provider(),
+        [[TextDelta(text="主回复"), StreamEnd()]],
+    )
+    agent = Agent(
+        client,
+        create_default_registry(tmp_path),
+        "openai",
+        use_structured_prompt=False,
+        task_manager=manager,
+    )
+    conversation = make_conversation("你好")
+
+    events = await collect_events(agent, conversation)
+
+    first_message = client.calls[0][0]["content"]
+    assert "<system-reminder>" in first_message
+    assert "## Background SubAgent Notifications" in first_message
+    assert "非结构化后台摘要" in first_message
+
+    subagent_events = [
+        event for event in events if isinstance(event, AgentSubAgentEvent)
+    ]
+    assert len(subagent_events) == 1
+    assert subagent_events[0].event_type == "completed"
+    assert subagent_events[0].agent_id == "child-2"
+    assert [message.role for message in conversation.get_messages()] == [
+        "user",
+        "assistant",
+    ]

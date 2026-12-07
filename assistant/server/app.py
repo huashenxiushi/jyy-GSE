@@ -6,9 +6,10 @@ import argparse
 import asyncio
 import contextlib
 import json
+import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -18,6 +19,13 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from assistant.core.agent import Agent, AgentMode, EffortLevel
+from assistant.core.agents import (
+    AgentDefinition,
+    AgentLoader,
+    TaskManager,
+    TraceManager,
+    filter_tools_for_agent,
+)
 from assistant.core.client import LLMClient, create_client
 from assistant.core.commands import (
     CommandError,
@@ -39,6 +47,7 @@ from assistant.core.events import (
     AgentHookNotification,
     AgentLoopComplete,
     AgentPermissionRequest,
+    AgentSubAgentEvent,
     AgentTextDelta,
     AgentThinkingDelta,
     AgentToolCallStart,
@@ -49,6 +58,7 @@ from assistant.core.events import (
     ApprovalDecision,
 )
 from assistant.core.hooks import (
+    ActionResult,
     HookConfigError,
     HookContext,
     HookEngine,
@@ -75,6 +85,13 @@ from assistant.core.tools.load_skill import LoadSkillTool
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 from assistant.core.tools.save_memory import SaveMemoryTool
 from assistant.core.tools.tool_search import ToolSearchTool
+from assistant.core.tools.agent_tool import SubAgentTool
+from assistant.core.worktree import (
+    WorktreeError,
+    WorktreeManager,
+    check_worktree_changes,
+    cleanup_stale_worktrees,
+)
 from assistant.integrations.knowledge import (
     KnowledgeBaseService,
     ReindexKnowledgeTool,
@@ -123,6 +140,10 @@ class CommandRequest(BaseModel):
     effort: EffortLevel = "medium"
 
 
+class WorktreeRemoveRequest(BaseModel):
+    force: bool = False
+
+
 @dataclass
 class PendingApproval:
     request_id: str
@@ -144,6 +165,18 @@ class PendingApproval:
             "reason": self.reason,
             "allow_persist": self.allow_persist,
         }
+
+
+@dataclass
+class SessionRun:
+    """单个会话的独立后台生成状态，支持回复期间自由切换其他会话。"""
+
+    session: Any
+    conversation: ConversationManager
+    cancel_event: asyncio.Event
+    task: asyncio.Task[None] | None = None
+    active_events: list[dict[str, Any]] = field(default_factory=list)
+    pending_approvals: dict[str, PendingApproval] = field(default_factory=dict)
 
 
 def _is_generating(app: FastAPI) -> bool:
@@ -170,6 +203,10 @@ def create_app(
     hooks_dir: str | Path | None = None,
     mcp_manager: MCPManager | None = None,
     mcp_config_path: str | Path | None = None,
+    agent_loader: AgentLoader | None = None,
+    worktree_manager: WorktreeManager | None = None,
+    task_manager: TaskManager | None = None,
+    trace_manager: TraceManager | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -328,6 +365,155 @@ def create_app(
 
     skill_executor.hook_engine = hook_engine
 
+    # ------------------------------------------------------------------
+    # Step 11B：SubAgent / Worktree / Hook agent 集成
+    # ------------------------------------------------------------------
+    if agent_loader is None:
+        agent_loader = AgentLoader(
+            project_root,
+            user_agents_dir=user_root / "agents",
+            project_agents_dir=project_root / ".assistant" / "agents",
+        )
+    if worktree_manager is None:
+        worktree_manager = WorktreeManager(project_root)
+    if task_manager is None:
+        task_manager = TaskManager()
+    if trace_manager is None:
+        trace_manager = TraceManager()
+
+    hook_agent_definition = AgentDefinition(
+        name="hook-agent",
+        description="Hook agent 动作使用的只读子 Agent",
+        system_prompt=(
+            "你是由 Hook 触发的只读子 Agent。只调研并汇报结论，"
+            "不要修改任何文件或执行有副作用的命令。"
+        ),
+        tools=("read_file", "glob", "grep", "search_knowledge"),
+    )
+    hook_agent_registry = filter_tools_for_agent(
+        registry,
+        hook_agent_definition,
+    )
+    hook_agent_checker = create_default_checker(
+        project_root,
+        mode=PermissionMode.PLAN,
+        user_rules_path=(
+            user_root / "permissions.yaml"
+            if user_data_dir is not None
+            else None
+        ),
+    )
+
+    async def _hook_agent_runner(
+        prompt: str,
+        ctx: HookContext,
+        timeout: float,
+    ) -> ActionResult:
+        del timeout  # 超时由 execute_agent 的 wait_for 统一控制
+        conversation = ConversationManager()
+        conversation.add_user_message(prompt)
+        runner = Agent(
+            client=app.state.client,
+            registry=hook_agent_registry,
+            protocol=app.state.current_provider.protocol,
+            mode="plan",
+            max_iterations=5,
+            work_dir=ctx.work_dir or project_root,
+            permission_checker=hook_agent_checker,
+            use_structured_prompt=False,
+            custom_system_prompt=hook_agent_definition.system_prompt,
+            hook_engine=None,
+        )
+        parts: list[str] = []
+        errors: list[str] = []
+        async for event in runner.run(conversation):
+            if isinstance(event, AgentTextDelta):
+                parts.append(event.text)
+            elif isinstance(event, AgentError):
+                errors.append(event.message)
+            elif isinstance(event, AgentPermissionRequest):
+                if not event.future.done():
+                    event.future.set_result(
+                        ApprovalDecision(
+                            action="deny",
+                            feedback=(
+                                "Hook 只读子 Agent 不支持交互审批"
+                            ),
+                        )
+                    )
+        output = "".join(parts).strip()
+        if errors and not output:
+            return ActionResult(
+                output="; ".join(errors),
+                success=False,
+            )
+        return ActionResult(
+            output=output or "(no output)",
+            success=not errors,
+        )
+
+    hook_engine.agent_runner = _hook_agent_runner
+
+    def _subagent_event_payload(
+        event: AgentSubAgentEvent,
+    ) -> dict[str, Any]:
+        return {
+            "type": "subagent_event",
+            "event_type": event.event_type,
+            "agent_id": event.agent_id,
+            "agent_type": event.agent_type,
+            "description": event.description,
+            "task_id": event.task_id,
+            "summary": event.summary,
+            "turns": event.turns,
+            "elapsed": round(event.elapsed, 3),
+            "worktree_path": event.worktree_path,
+            "worktree_branch": event.worktree_branch,
+            "is_error": event.is_error,
+        }
+
+    async def _flush_subagent_events() -> None:
+        while app.state.subagent_event_queue:
+            payload = app.state.subagent_event_queue.pop(0)
+            await _broadcast(payload)
+
+    def _forward_subagent_event(event: AgentSubAgentEvent) -> None:
+        app.state.subagent_event_queue.append(
+            _subagent_event_payload(event)
+        )
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        current = app.state.subagent_flush_task
+        if current is None or current.done():
+            app.state.subagent_flush_task = loop.create_task(
+                _flush_subagent_events()
+            )
+
+    if registry.get("agent") is None:
+        registry.register(
+            SubAgentTool(
+                registry,
+                client_getter=_current_client,
+                protocol_getter=_current_protocol,
+                work_dir=project_root,
+                permission_checker=permission_checker,
+                agent_loader=agent_loader,
+                hook_engine=hook_engine,
+                task_manager=task_manager,
+                trace_manager=trace_manager,
+                worktree_manager=worktree_manager,
+                parent_conversation_getter=(
+                    lambda: app.state.conversation
+                ),
+                parent_mode_getter=lambda: app.state.mode,
+                client_resolver=_resolve_model,
+                on_event=_forward_subagent_event,
+                instructions=instructions,
+            )
+        )
+
     mcp_manager_injected = mcp_manager is not None
     if mcp_manager is None:
         mcp_manager = MCPManager()
@@ -361,6 +547,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        with contextlib.suppress(Exception):
+            if await app.state.worktree_manager.is_git_repo():
+                await cleanup_stale_worktrees(
+                    app.state.worktree_manager,
+                    active_slugs=(
+                        app.state.task_manager.active_worktree_slugs()
+                    ),
+                )
+
         await app.state.hook_engine.run_hooks(
             LifecycleEvent.STARTUP.value,
             HookContext(
@@ -398,6 +593,22 @@ def create_app(
         try:
             yield
         finally:
+            for run in list(app.state.session_runs.values()):
+                for pending in list(run.pending_approvals.values()):
+                    if not pending.future.done():
+                        pending.future.cancel()
+                run.pending_approvals.clear()
+                run.cancel_event.set()
+                if run.task is not None and not run.task.done():
+                    run.task.cancel()
+            running_tasks = [
+                run.task
+                for run in list(app.state.session_runs.values())
+                if run.task is not None and not run.task.done()
+            ]
+            if running_tasks:
+                await asyncio.gather(*running_tasks, return_exceptions=True)
+            app.state.session_runs.clear()
             for pending in list(app.state.pending_approvals.values()):
                 if not pending.future.done():
                     pending.future.cancel()
@@ -409,6 +620,15 @@ def create_app(
                 active.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await active
+            await app.state.task_manager.aclose()
+            flush_task = app.state.subagent_flush_task
+            if flush_task is not None and not flush_task.done():
+                flush_task.cancel()
+                with contextlib.suppress(
+                    asyncio.CancelledError,
+                    Exception,
+                ):
+                    await flush_task
             await app.state.hook_engine.run_hooks(
                 LifecycleEvent.SESSION_END.value,
                 HookContext(
@@ -447,6 +667,7 @@ def create_app(
     app.state.instructions = instructions
     app.state.pending_approvals: dict[str, PendingApproval] = {}
     app.state.resolved_approvals: set[str] = set()
+    app.state.session_runs: dict[str, SessionRun] = {}
     app.state.session_manager = session_manager
     app.state.current_session = current_session
     app.state.mode: AgentMode = "default"
@@ -462,12 +683,45 @@ def create_app(
     app.state.mcp_manager = mcp_manager
     app.state.mcp_load_error: str | None = None
     app.state.mcp_manager_injected = mcp_manager_injected
+    app.state.agent_loader = agent_loader
+    app.state.worktree_manager = worktree_manager
+    app.state.task_manager = task_manager
+    app.state.trace_manager = trace_manager
+    app.state.hook_agent_runner = _hook_agent_runner
+    app.state.subagent_event_queue: list[dict[str, Any]] = []
+    app.state.subagent_flush_task: asyncio.Task[None] | None = None
+    app.state.last_speed: dict[str, Any] | None = None
     app.state.total_usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_read_tokens": 0,
         "cache_creation_tokens": 0,
     }
+
+    def _is_session_running(session_id: str) -> bool:
+        run = app.state.session_runs.get(session_id)
+        return run is not None and run.task is not None and not run.task.done()
+
+    def _running_session_ids() -> list[str]:
+        return [
+            sid
+            for sid, run in app.state.session_runs.items()
+            if run.task is not None and not run.task.done()
+        ]
+
+    def _bind_current_run_views() -> None:
+        """把当前选中会话的运行视图同步到 app.state 兼容属性。"""
+        run = app.state.session_runs.get(app.state.current_session.session_id)
+        if run is not None and (run.task is None or not run.task.done()):
+            app.state.active_task = run.task
+            app.state.cancel_event = run.cancel_event
+            app.state.active_events = run.active_events
+            app.state.pending_approvals = run.pending_approvals
+        else:
+            app.state.active_task = None
+            app.state.cancel_event = None
+            app.state.active_events = []
+            app.state.pending_approvals = {}
 
     def _reset_compression_state() -> None:
         """会话切换/清空时重置压缩熔断与恢复快照，避免跨会话泄漏。"""
@@ -476,18 +730,34 @@ def create_app(
 
     def _reset_runtime_state(*, clear_conversation: bool) -> None:
         if clear_conversation:
-            app.state.conversation.clear()
+            if _running_session_ids():
+                # 有后台会话在跑时，为当前会话分配新容器，不清空正在跑的历史。
+                app.state.conversation = ConversationManager()
+            else:
+                app.state.conversation.clear()
         app.state.permission_checker.clear_session_allows()
-        app.state.active_skills.clear()
-        app.state.active_skill_tools.clear()
+        if _running_session_ids():
+            app.state.active_skills = {}
+            app.state.active_skill_tools = {}
+            app.state.skill_executor.active_skills = app.state.active_skills
+            app.state.skill_executor.active_skill_tools = (
+                app.state.active_skill_tools
+            )
+        else:
+            app.state.active_skills.clear()
+            app.state.active_skill_tools.clear()
         app.state.tool_registry.reset_discovered()
         _reset_compression_state()
+        app.state.task_manager.drain_notifications()
+        app.state.subagent_event_queue.clear()
+        app.state.last_speed = None
         app.state.total_usage = {
             "input_tokens": 0,
             "output_tokens": 0,
             "cache_read_tokens": 0,
             "cache_creation_tokens": 0,
         }
+        _bind_current_run_views()
 
     async def _fire_session_transition_hooks() -> None:
         """会话新建/切换/清空时依次触发 session_end 与 session_start。"""
@@ -632,6 +902,143 @@ def create_app(
             "load_error": app.state.hook_load_error,
         }
 
+    @app.get("/api/agents")
+    async def agents() -> dict:
+        loader: AgentLoader = app.state.agent_loader
+        return {
+            "agents": [
+                {
+                    "name": definition.name,
+                    "description": definition.description,
+                    "source": definition.source,
+                    "tools": (
+                        list(definition.tools)
+                        if definition.tools is not None
+                        else None
+                    ),
+                    "permission_mode": (
+                        definition.permission_mode.value
+                        if definition.permission_mode is not None
+                        else None
+                    ),
+                    "isolation": definition.isolation,
+                    "max_turns": definition.max_turns,
+                }
+                for definition in loader.list_agents()
+            ]
+        }
+
+    @app.get("/api/tasks")
+    async def tasks() -> dict:
+        manager: TaskManager = app.state.task_manager
+        traces: TraceManager = app.state.trace_manager
+        return {
+            "tasks": [
+                {
+                    "task_id": task.task_id,
+                    "agent_id": task.agent_id,
+                    "agent_type": task.agent_type,
+                    "description": task.description,
+                    "status": task.status,
+                    "elapsed": round(task.elapsed, 3),
+                    "turns": task.turns,
+                    "input_tokens": task.input_tokens,
+                    "output_tokens": task.output_tokens,
+                    "worktree_path": task.worktree_path,
+                    "worktree_branch": task.worktree_branch,
+                    "error": task.error,
+                }
+                for task in manager.list_tasks()
+            ],
+            "traces": [
+                {
+                    "trace_id": record.trace_id,
+                    "agent_id": record.agent_id,
+                    "parent_agent_id": record.parent_agent_id,
+                    "agent_type": record.agent_type,
+                    "description": record.description,
+                    "mode": record.mode,
+                    "status": record.status,
+                    "turns": record.turns,
+                    "input_tokens": record.input_tokens,
+                    "output_tokens": record.output_tokens,
+                    "worktree_path": record.worktree_path,
+                    "worktree_branch": record.worktree_branch,
+                    "error": record.error,
+                    "started_at": record.started_at,
+                    "finished_at": record.finished_at,
+                }
+                for record in traces.list_records()
+            ],
+        }
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    async def cancel_task(task_id: str) -> dict:
+        manager: TaskManager = app.state.task_manager
+        task = manager.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="后台任务不存在")
+        cancelled = manager.cancel(task_id)
+        return {
+            "task_id": task_id,
+            "cancelled": cancelled,
+            "status": task.status,
+        }
+
+    @app.get("/api/worktrees")
+    async def worktrees() -> dict:
+        manager: WorktreeManager = app.state.worktree_manager
+        items: list[dict[str, Any]] = []
+        for info in await manager.list_worktrees():
+            changes = await check_worktree_changes(
+                info.path,
+                info.base_branch,
+            )
+            items.append(
+                {
+                    "slug": info.slug,
+                    "path": str(info.path),
+                    "branch": info.branch,
+                    "base_branch": info.base_branch,
+                    "ephemeral": info.ephemeral,
+                    "changes": {
+                        "has_changes": changes.has_changes,
+                        "uncommitted_count": changes.uncommitted_count,
+                        "untracked_count": changes.untracked_count,
+                        "commits_ahead": changes.commits_ahead,
+                    },
+                }
+            )
+        return {"worktrees": items}
+
+    @app.post("/api/worktrees/{slug:path}/remove")
+    async def remove_worktree(
+        slug: str,
+        payload: WorktreeRemoveRequest | None = None,
+    ) -> dict:
+        manager: WorktreeManager = app.state.worktree_manager
+        force = payload.force if payload is not None else False
+        try:
+            result = await manager.remove(slug, force=force)
+        except WorktreeError as exc:
+            if "不存在" in str(exc):
+                raise HTTPException(
+                    status_code=404,
+                    detail=str(exc),
+                ) from exc
+            raise HTTPException(
+                status_code=500,
+                detail=str(exc),
+            ) from exc
+        if not result.removed:
+            raise HTTPException(status_code=409, detail=result.message)
+        return {
+            "status": "removed",
+            "slug": result.slug,
+            "path": str(result.path),
+            "branch": result.branch,
+        }
+
     @app.get("/api/mcp")
     async def mcp_status() -> dict:
         return _mcp_status_payload()
@@ -723,7 +1130,9 @@ def create_app(
             "mode": app.state.mode,
             "current_provider": app.state.current_provider.name,
             "running": _is_generating(app),
+            "running_sessions": _running_session_ids(),
             "usage": dict(app.state.total_usage),
+            "last_speed": app.state.last_speed,
             "context_tokens": app.state.conversation.current_tokens(),
             "context_window": app.state.current_provider.context_window,
             "messages": app.state.conversation.to_public_history(),
@@ -825,40 +1234,144 @@ def create_app(
     async def list_sessions() -> dict:
         return {
             "current": app.state.current_session.session_id,
+            "running_sessions": _running_session_ids(),
             "sessions": [
                 asdict(summary)
                 for summary in app.state.session_manager.list_sessions()
             ],
         }
 
-    @app.post("/api/sessions")
-    async def create_session() -> dict[str, str]:
-        if _is_generating(app):
-            raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
+    def _is_current_session_empty() -> bool:
+        if _is_session_running(app.state.current_session.session_id):
+            return False
+        if app.state.conversation.get_messages():
+            return False
+        return len(app.state.current_session.load_messages()) == 0
+
+    async def _create_or_reuse_session() -> tuple[str, bool]:
+        """当前会话为空或已存在空闲空会话时直接复用，防止反复点击创建一堆空会话。"""
+        if _is_current_session_empty():
+            _reset_runtime_state(clear_conversation=True)
+            await _fire_session_transition_hooks()
+            return app.state.current_session.session_id, True
+
+        for summary in app.state.session_manager.list_sessions():
+            if summary.message_count == 0 and not _is_session_running(
+                summary.session_id
+            ):
+                existing = app.state.session_manager.get_session(
+                    summary.session_id
+                )
+                if existing is not None:
+                    app.state.current_session = existing
+                    _reset_runtime_state(clear_conversation=True)
+                    await _fire_session_transition_hooks()
+                    return existing.session_id, True
+
         session = app.state.session_manager.create_session()
         app.state.current_session = session
         _reset_runtime_state(clear_conversation=True)
         await _fire_session_transition_hooks()
-        return {"session_id": session.session_id}
+        return session.session_id, False
+
+    def _switch_to_session_sync(session_id: str) -> tuple[Any, bool]:
+        """切换到指定会话；若目标正在后台运行则直接挂载其内存运行态。"""
+        run = app.state.session_runs.get(session_id)
+        if run is not None and (run.task is None or not run.task.done()):
+            app.state.current_session = run.session
+            app.state.conversation = run.conversation
+            _bind_current_run_views()
+            return run.session, True
+
+        target_conversation = (
+            ConversationManager()
+            if _running_session_ids()
+            else app.state.conversation
+        )
+        session = app.state.session_manager.load_into_conversation(
+            session_id,
+            target_conversation,
+        )
+        app.state.conversation = target_conversation
+        app.state.current_session = session
+        _reset_runtime_state(clear_conversation=False)
+        return session, False
+
+    async def _delete_session_internal(
+        session_id: str,
+    ) -> tuple[bool, bool]:
+        """删除指定会话；若删的是当前会话，自动切换到最近会话或新建空白会话。"""
+        is_current = session_id == app.state.current_session.session_id
+        deleted = app.state.session_manager.delete_session(session_id)
+        if not deleted:
+            return False, False
+
+        if is_current:
+            remaining = app.state.session_manager.list_sessions()
+            if remaining:
+                _switch_to_session_sync(remaining[0].session_id)
+            else:
+                next_session = app.state.session_manager.create_session()
+                app.state.current_session = next_session
+                _reset_runtime_state(clear_conversation=True)
+            await _fire_session_transition_hooks()
+
+        return True, is_current
+
+    @app.post("/api/sessions")
+    async def create_session() -> dict[str, Any]:
+        if bool(getattr(app.state, "running_command", False)):
+            raise HTTPException(status_code=409, detail="正在执行命令，请等待完成")
+        session_id, reused = await _create_or_reuse_session()
+        return {"session_id": session_id, "reused": reused}
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_session(session_id: str) -> dict[str, Any]:
+        if _is_session_running(session_id):
+            raise HTTPException(
+                status_code=409,
+                detail="该会话正在生成回复，请先停止后再删除",
+            )
+        if bool(getattr(app.state, "running_command", False)):
+            raise HTTPException(status_code=409, detail="正在执行命令，请等待完成")
+        deleted, switched = await _delete_session_internal(session_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        return {
+            "deleted": session_id,
+            "current": app.state.current_session.session_id,
+            "switched": switched,
+            "running": _is_generating(app),
+            "running_sessions": _running_session_ids(),
+            "messages": app.state.conversation.to_public_history(),
+            "active_events": list(app.state.active_events),
+            "pending_approvals": [
+                pending.public()
+                for pending in app.state.pending_approvals.values()
+            ],
+        }
 
     @app.post("/api/sessions/{session_id}/load")
     async def load_session(session_id: str) -> dict:
-        if _is_generating(app):
-            raise HTTPException(status_code=409, detail="正在生成回复，请等待或点击停止")
+        if bool(getattr(app.state, "running_command", False)):
+            raise HTTPException(status_code=409, detail="正在执行命令，请等待完成")
         try:
-            session = app.state.session_manager.load_into_conversation(
-                session_id,
-                app.state.conversation,
-            )
+            session, is_running = _switch_to_session_sync(session_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="会话不存在") from exc
 
-        app.state.current_session = session
-        _reset_runtime_state(clear_conversation=False)
-        await _fire_session_transition_hooks()
+        if not is_running:
+            await _fire_session_transition_hooks()
         return {
             "session_id": session.session_id,
+            "running": is_running,
+            "running_sessions": _running_session_ids(),
             "messages": app.state.conversation.to_public_history(),
+            "active_events": list(app.state.active_events),
+            "pending_approvals": [
+                pending.public()
+                for pending in app.state.pending_approvals.values()
+            ],
         }
 
     async def _broadcast(payload: dict[str, Any]) -> None:
@@ -873,13 +1386,23 @@ def create_app(
         request_id: str,
         payload: ApprovalRequest,
     ) -> tuple[str, str]:
+        owner_map: dict[str, PendingApproval] | None = None
         pending = app.state.pending_approvals.get(request_id)
-        if pending is None:
+        if pending is not None:
+            owner_map = app.state.pending_approvals
+        else:
+            for run in app.state.session_runs.values():
+                candidate = run.pending_approvals.get(request_id)
+                if candidate is not None:
+                    pending = candidate
+                    owner_map = run.pending_approvals
+                    break
+        if pending is None or owner_map is None:
             if request_id in app.state.resolved_approvals:
                 return "conflict", "该审批已被处理"
             return "not_found", "审批请求不存在或已过期"
         if pending.future.done():
-            app.state.pending_approvals.pop(request_id, None)
+            owner_map.pop(request_id, None)
             app.state.resolved_approvals.add(request_id)
             return "conflict", "该审批已被处理"
         pending.future.set_result(
@@ -889,7 +1412,7 @@ def create_app(
                 feedback=payload.feedback,
             )
         )
-        app.state.pending_approvals.pop(request_id, None)
+        owner_map.pop(request_id, None)
         app.state.resolved_approvals.add(request_id)
         return "ok", ""
 
@@ -916,11 +1439,18 @@ def create_app(
             "action": payload.action,
         }
 
-    def _cancel_pending_approvals() -> None:
-        for pending in list(app.state.pending_approvals.values()):
+    def _cancel_pending_approvals(
+        approvals: dict[str, PendingApproval] | None = None,
+    ) -> None:
+        target = (
+            approvals
+            if approvals is not None
+            else app.state.pending_approvals
+        )
+        for pending in list(target.values()):
             if not pending.future.done():
                 pending.future.cancel()
-        app.state.pending_approvals.clear()
+        target.clear()
 
     async def _perform_manual_compact(
         focus: str,
@@ -973,6 +1503,20 @@ def create_app(
         if primary == "permission":
             return not stripped_args
         if primary == "session":
+            return (
+                not stripped_args
+                or stripped_args.lower() == "list"
+            )
+        if primary == "tasks":
+            parts = stripped_args.split()
+            return (
+                not parts
+                or (
+                    len(parts) == 2
+                    and parts[0].lower() == "cancel"
+                )
+            )
+        if primary == "worktree":
             return (
                 not stripped_args
                 or stripped_args.lower() == "list"
@@ -1066,9 +1610,7 @@ def create_app(
                     "content": text,
                 }
             )
-            app.state.active_task = asyncio.create_task(
-                _run_agent_turn(text, self.effort)
-            )
+            _start_agent_turn(text, self.effort)
 
         async def set_mode(self, mode: AgentMode) -> None:
             app.state.mode = mode
@@ -1099,24 +1641,31 @@ def create_app(
             return "\n".join(lines)
 
         async def create_new_session(self) -> str:
-            session = app.state.session_manager.create_session()
-            app.state.current_session = session
-            _reset_runtime_state(clear_conversation=True)
-            await _fire_session_transition_hooks()
-            return session.session_id
+            session_id, _reused = await _create_or_reuse_session()
+            return session_id
 
         async def load_session_by_id(self, session_id: str) -> str:
             try:
-                session = app.state.session_manager.load_into_conversation(
-                    session_id,
-                    app.state.conversation,
-                )
+                session, is_running = _switch_to_session_sync(session_id)
             except FileNotFoundError as exc:
                 raise CommandError(f"会话不存在: {session_id}") from exc
-            app.state.current_session = session
-            _reset_runtime_state(clear_conversation=False)
-            await _fire_session_transition_hooks()
+            if not is_running:
+                await _fire_session_transition_hooks()
             return f"已加载会话: {session.session_id}"
+
+        async def delete_session_by_id(self, session_id: str = "") -> str:
+            target = session_id.strip() or app.state.current_session.session_id
+            if _is_session_running(target):
+                raise CommandError("该会话正在生成回复，请先停止后再删除")
+            deleted, switched = await _delete_session_internal(target)
+            if not deleted:
+                raise CommandError(f"会话不存在: {target}")
+            if switched:
+                return (
+                    f"已删除会话: {target}，"
+                    f"当前会话切换为: {app.state.current_session.session_id}"
+                )
+            return f"已删除会话: {target}"
 
         async def get_status_text(self) -> str:
             provider = app.state.current_provider
@@ -1138,6 +1687,116 @@ def create_app(
                     f"- 已激活 Skill: {skills}",
                     f"- 已加载 Hook: {len(app.state.hook_engine.hooks)}",
                 ]
+            )
+
+        async def list_tasks_text(self) -> str:
+            manager: TaskManager = app.state.task_manager
+            traces: TraceManager = app.state.trace_manager
+            lines = ["## 后台 SubAgent 任务"]
+            tasks = manager.list_tasks()
+            if tasks:
+                for task in tasks:
+                    line = (
+                        f"- {task.task_id} agent={task.agent_type} "
+                        f"status={task.status} "
+                        f"elapsed={task.elapsed:.2f}s "
+                        f"turns={task.turns}"
+                    )
+                    if task.worktree_path:
+                        line += f" worktree={task.worktree_path}"
+                    lines.append(line)
+            else:
+                lines.append("（暂无后台任务）")
+
+            lines.append("## 最近 Trace")
+            records = traces.list_records()
+            if records:
+                for record in records[-10:]:
+                    lines.append(
+                        f"- {record.agent_id} "
+                        f"[{record.agent_type}] "
+                        f"status={record.status} "
+                        f"turns={record.turns}"
+                    )
+            else:
+                lines.append("（暂无 Trace 记录）")
+            return "\n".join(lines)
+
+        async def cancel_task_by_id(self, task_id: str) -> str:
+            manager: TaskManager = app.state.task_manager
+            task = manager.get(task_id)
+            if task is None:
+                raise CommandError(f"任务不存在: {task_id}")
+            if not manager.cancel(task_id):
+                return (
+                    f"任务 {task_id} 当前状态为 {task.status}，"
+                    "无需取消。"
+                )
+            return f"已取消任务: {task_id}"
+
+        async def list_worktrees_text(self) -> str:
+            manager: WorktreeManager = app.state.worktree_manager
+            infos = await manager.list_worktrees()
+            lines = ["## Worktrees"]
+            if not infos:
+                lines.append("（暂无受管 Worktree）")
+                return "\n".join(lines)
+            for info in infos:
+                changes = await check_worktree_changes(
+                    info.path,
+                    info.base_branch,
+                )
+                lines.append(
+                    f"- {info.slug} | branch={info.branch} "
+                    f"| path={info.path} "
+                    f"| changes={changes.has_changes}"
+                )
+            return "\n".join(lines)
+
+        async def manage_worktree(self, action: str, args: str) -> str:
+            manager: WorktreeManager = app.state.worktree_manager
+            if action == "create":
+                slug = args.strip()
+                if not slug:
+                    raise CommandError(
+                        "用法: /worktree create <slug>"
+                    )
+                try:
+                    info = await manager.create(slug)
+                except WorktreeError as exc:
+                    raise CommandError(str(exc)) from exc
+                return (
+                    f"已创建 Worktree: {info.slug} -> "
+                    f"{info.path} ({info.branch})"
+                )
+            if action == "remove":
+                tokens = args.split()
+                force = "--force" in tokens
+                slug = next(
+                    (
+                        token
+                        for token in tokens
+                        if not token.startswith("-")
+                    ),
+                    "",
+                )
+                if not slug:
+                    raise CommandError(
+                        "用法: /worktree remove <slug> [--force]"
+                    )
+                try:
+                    result = await manager.remove(
+                        slug,
+                        force=force,
+                    )
+                except WorktreeError as exc:
+                    raise CommandError(str(exc)) from exc
+                if result.removed:
+                    return f"已移除 Worktree: {result.slug}"
+                return result.message
+            raise CommandError(
+                "用法: /worktree "
+                "[list|create <slug>|remove <slug> [--force]]"
             )
 
         async def get_memory_text(self) -> str:
@@ -1202,9 +1861,13 @@ def create_app(
                     f"Hook 重载失败（已保留旧配置）: {exc}"
                 ) from exc
             old_engine = app.state.hook_engine
+            new_engine.agent_runner = app.state.hook_agent_runner
             app.state.hook_engine = new_engine
             app.state.hook_load_error = None
             app.state.skill_executor.hook_engine = new_engine
+            agent_tool = app.state.tool_registry.get("agent")
+            if isinstance(agent_tool, SubAgentTool):
+                agent_tool.hook_engine = new_engine
             await old_engine.aclose()
             return f"已重载 {len(new_engine.hooks)} 个 Hook。"
 
@@ -1281,21 +1944,41 @@ def create_app(
         return result
 
 
-    async def _run_agent_turn(content: str, effort: EffortLevel = "medium") -> None:
-        conversation_manager: ConversationManager = app.state.conversation
+    def _start_agent_turn(
+        content: str,
+        effort: EffortLevel = "medium",
+    ) -> asyncio.Task[None]:
         session = app.state.current_session
-        provider = app.state.current_provider
-        current_task = asyncio.current_task()
+        conversation_manager = app.state.conversation
+        run = SessionRun(
+            session=session,
+            conversation=conversation_manager,
+            cancel_event=asyncio.Event(),
+        )
+        app.state.session_runs[session.session_id] = run
+        task = asyncio.create_task(_run_agent_turn(run, content, effort))
+        run.task = task
+        _bind_current_run_views()
+        return task
 
-        app.state.active_events = []
-        app.state.cancel_event = asyncio.Event()
-        cancel_event = app.state.cancel_event
+    async def _run_agent_turn(
+        run: SessionRun,
+        content: str,
+        effort: EffortLevel = "medium",
+    ) -> None:
+        conversation_manager = run.conversation
+        session = run.session
+        provider = app.state.current_provider
+        cancel_event = run.cancel_event
+
+        def _is_viewing() -> bool:
+            return app.state.current_session.session_id == session.session_id
 
         def _on_message(message: Message) -> None:
             # 已提交进历史的内容由 state.messages 负责渲染，
-            # 清掉 active_events 避免断线重连时同一轮内容被回放两次。
+            # 清掉本会话 active_events 避免切回或重连时同一轮内容被回放两次。
             session.append_message(message)
-            app.state.active_events.clear()
+            run.active_events.clear()
 
         agent = Agent(
             client=app.state.client,
@@ -1322,17 +2005,24 @@ def create_app(
             mcp_instructions=(
                 app.state.mcp_manager.get_server_instructions()
             ),
+            agent_loader=app.state.agent_loader,
+            task_manager=app.state.task_manager,
         )
 
         user_message = conversation_manager.add_user_message(content)
         session.append_message(user_message)
 
         async def emit(payload: dict[str, Any]) -> None:
-            await _broadcast(payload)
             if payload["type"] in ACTIVE_EVENT_TYPES:
-                app.state.active_events.append(payload)
+                run.active_events.append(payload)
+            if _is_viewing():
+                await _broadcast(payload)
 
         turns_completed = 0
+        turn_start = time.perf_counter()
+        turn_first_token_at: float | None = None
+        total_gen_elapsed = 0.0
+        total_gen_output_tokens = 0
         try:
             async for event in agent.run(
                 conversation_manager,
@@ -1340,10 +2030,16 @@ def create_app(
                 cancel_event=cancel_event,
             ):
                 if isinstance(event, AgentThinkingDelta):
+                    if turn_first_token_at is None:
+                        turn_first_token_at = time.perf_counter()
                     await emit({"type": "thinking_delta", "text": event.text})
                 elif isinstance(event, AgentTextDelta):
+                    if turn_first_token_at is None:
+                        turn_first_token_at = time.perf_counter()
                     await emit({"type": "text_delta", "text": event.text})
                 elif isinstance(event, AgentToolCallStart):
+                    if turn_first_token_at is None:
+                        turn_first_token_at = time.perf_counter()
                     await emit(
                         {
                             "type": "tool_call_start",
@@ -1371,11 +2067,23 @@ def create_app(
                         allow_persist=event.allow_persist,
                         future=event.future,
                     )
-                    app.state.pending_approvals[event.request_id] = pending
-                    await emit(
-                        {"type": "approval_request", **pending.public()}
-                    )
+                    run.pending_approvals[event.request_id] = pending
+                    if _is_viewing():
+                        await _broadcast(
+                            {"type": "approval_request", **pending.public()}
+                        )
+                    else:
+                        await _broadcast(
+                            {
+                                "type": "session_updated",
+                                "session_id": session.session_id,
+                                "running": True,
+                            }
+                        )
                 elif isinstance(event, AgentToolResult):
+                    # 工具执行完成后重置下一轮 LLM 计时起点，不把工具耗时算入生成速率。
+                    turn_start = time.perf_counter()
+                    turn_first_token_at = None
                     await emit(
                         {
                             "type": "tool_result",
@@ -1388,6 +2096,35 @@ def create_app(
                     )
                 elif isinstance(event, AgentTurnComplete):
                     turns_completed = event.turn
+                    now = time.perf_counter()
+                    decode_elapsed = (
+                        now - turn_first_token_at
+                        if turn_first_token_at is not None
+                        else 0.0
+                    )
+                    gen_elapsed = max(
+                        0.001,
+                        decode_elapsed
+                        if decode_elapsed >= 0.005
+                        else (now - turn_start),
+                    )
+                    turn_tps = (
+                        round(event.output_tokens / gen_elapsed, 1)
+                        if event.output_tokens > 0
+                        else 0.0
+                    )
+                    if event.output_tokens > 0:
+                        total_gen_output_tokens += event.output_tokens
+                        total_gen_elapsed += gen_elapsed
+                    turn_speed = {
+                        "tokens_per_sec": turn_tps,
+                        "output_tokens": event.output_tokens,
+                        "elapsed": round(gen_elapsed, 3),
+                    }
+                    if _is_viewing():
+                        app.state.last_speed = turn_speed
+                    turn_start = now
+                    turn_first_token_at = None
                     await emit(
                         {
                             "type": "turn_complete",
@@ -1398,12 +2135,14 @@ def create_app(
                                 "cache_read_tokens": event.cache_read_tokens,
                                 "cache_creation_tokens": event.cache_creation_tokens,
                             },
+                            "speed": turn_speed,
                         }
                     )
                 elif isinstance(event, AgentError):
-                    await _broadcast(
-                        {"type": "error", "message": event.message}
-                    )
+                    if _is_viewing():
+                        await _broadcast(
+                            {"type": "error", "message": event.message}
+                        )
                 elif isinstance(event, AgentHookNotification):
                     await emit(
                         {
@@ -1430,6 +2169,8 @@ def create_app(
                             "message": event.message,
                         }
                     )
+                elif isinstance(event, AgentSubAgentEvent):
+                    await emit(_subagent_event_payload(event))
                 elif isinstance(event, AgentLoopComplete):
                     app.state.total_usage["input_tokens"] += (
                         event.total_input_tokens
@@ -1449,38 +2190,69 @@ def create_app(
                         if conversation_manager.pop_last_if_user() is not None:
                             session.pop_last_record()
                     if event.stop_reason != "error":
-                        await _broadcast(
-                            {
-                                "type": "done",
-                                "usage": dict(app.state.total_usage),
-                                "cancelled": event.stop_reason == "cancelled",
-                                "stop_reason": event.stop_reason,
-                                "total_turns": event.total_turns,
-                            }
+                        overall_tps = (
+                            round(
+                                total_gen_output_tokens / total_gen_elapsed,
+                                1,
+                            )
+                            if total_gen_output_tokens > 0
+                            and total_gen_elapsed > 0
+                            else 0.0
                         )
+                        overall_speed = {
+                            "tokens_per_sec": overall_tps,
+                            "output_tokens": total_gen_output_tokens,
+                            "elapsed": round(total_gen_elapsed, 3),
+                        }
+                        if total_gen_output_tokens > 0 and _is_viewing():
+                            app.state.last_speed = overall_speed
+                        await _flush_subagent_events()
+                        if _is_viewing():
+                            await _broadcast(
+                                {
+                                    "type": "done",
+                                    "usage": dict(app.state.total_usage),
+                                    "speed": overall_speed,
+                                    "cancelled": (
+                                        event.stop_reason == "cancelled"
+                                    ),
+                                    "stop_reason": event.stop_reason,
+                                    "total_turns": event.total_turns,
+                                }
+                            )
         except asyncio.CancelledError:
             if conversation_manager.pop_last_if_user() is not None:
                 session.pop_last_record()
-            with contextlib.suppress(Exception):
-                await _broadcast(
-                    {
-                        "type": "done",
-                        "usage": dict(app.state.total_usage),
-                        "cancelled": True,
-                        "stop_reason": "cancelled",
-                        "total_turns": turns_completed,
-                    }
-                )
+            if _is_viewing():
+                with contextlib.suppress(Exception):
+                    await _broadcast(
+                        {
+                            "type": "done",
+                            "usage": dict(app.state.total_usage),
+                            "cancelled": True,
+                            "stop_reason": "cancelled",
+                            "total_turns": turns_completed,
+                        }
+                    )
             raise
         except Exception as exc:  # noqa: BLE001 - 兜底，避免任务静默崩溃
-            with contextlib.suppress(Exception):
-                await _broadcast({"type": "error", "message": str(exc)})
+            if _is_viewing():
+                with contextlib.suppress(Exception):
+                    await _broadcast({"type": "error", "message": str(exc)})
         finally:
-            _cancel_pending_approvals()
-            if app.state.active_task is current_task:
-                app.state.active_task = None
-                app.state.cancel_event = None
-                app.state.active_events = []
+            _cancel_pending_approvals(run.pending_approvals)
+            if app.state.session_runs.get(session.session_id) is run:
+                app.state.session_runs.pop(session.session_id, None)
+            _bind_current_run_views()
+            if not _is_viewing():
+                with contextlib.suppress(Exception):
+                    await _broadcast(
+                        {
+                            "type": "session_updated",
+                            "session_id": session.session_id,
+                            "running": False,
+                        }
+                    )
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -1594,9 +2366,7 @@ def create_app(
                             {"type": "error", "message": "正在生成回复，请等待或点击停止"}
                         )
                         continue
-                    app.state.active_task = asyncio.create_task(
-                        _run_agent_turn(content, effort)
-                    )
+                    _start_agent_turn(content, effort)
                 else:
                     await websocket.send_json(
                         {"type": "error", "message": f"未知消息类型: {message_type}"}

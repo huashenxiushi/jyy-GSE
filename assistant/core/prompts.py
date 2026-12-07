@@ -102,6 +102,7 @@ USING_TOOLS_SECTION = PromptSection(
         "- 独立的只读工具调用可以并行；有副作用的工具按顺序执行。\n"
         "- 遇到可复用流程时调用 load_skill 获取完整 SOP。\n"
         "- 若任务需要 Deferred Tools 列表中的外部（MCP）工具，先调用 tool_search 按名称或关键词加载，再调用该工具。\n"
+        "- 复杂独立调研或跨文件并行任务可调用 agent 工具委派子 Agent；多处独立只读或 Worktree 隔离任务可在同一轮并行发起。\n"
         "- 涉及用户个人笔记、课程资料、办事攻略或归档文档时，优先调用 search_knowledge 检索 knowledge/ 个人知识库，必要时用 read_file 查看完整上下文，更新或整理笔记复用 write_file / edit_file。\n"
         "- 用户纠正偏好、表达习惯或提供当前短期焦点时，调用 save_memory 记录；不要把长篇参考资料塞进记忆层。"
     ),
@@ -223,6 +224,7 @@ def build_runtime_context(
     active_skills: dict[str, str] | None = None,
     deferred_tools: list[str] | None = None,
     mcp_instructions: list[tuple[str, str]] | None = None,
+    subagent_catalog: list[tuple[str, str]] | None = None,
 ) -> str:
     """把每轮可能变化的内容装进单个 <system-reminder>。"""
     parts: list[str] = [
@@ -256,6 +258,16 @@ def build_runtime_context(
             "## Deferred Tools (use tool_search to load)\n"
             + ", ".join(deferred_tools)
         )
+
+    if subagent_catalog:
+        lines = [
+            "## Available SubAgents (use `agent` tool to delegate)"
+        ]
+        lines.extend(
+            f"- {name}: {description}"
+            for name, description in subagent_catalog
+        )
+        parts.append("\n".join(lines))
 
     if skill_catalog:
         lines = ["## Available Skills Catalog"]

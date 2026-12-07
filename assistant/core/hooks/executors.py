@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -16,6 +17,11 @@ from assistant.core.hooks.models import Action, ActionResult, HookContext
 logger = logging.getLogger(__name__)
 
 _HTTP_RESPONSE_PREVIEW = 500
+
+HookAgentRunner = Callable[
+    [str, HookContext, float],
+    Awaitable[ActionResult],
+]
 
 
 async def execute_command(action: Action, ctx: HookContext) -> ActionResult:
@@ -146,17 +152,52 @@ async def execute_http(
         return ActionResult(output=f"HTTP error: {exc}", success=False)
 
 
-async def execute_agent(action: Action, ctx: HookContext) -> ActionResult:
-    """agent 动作占位，真实子 Agent 执行留给 Step 11。"""
-    _ = ctx.expand(action.prompt)
-    logger.info("agent hook action is not yet implemented (planned for Step 11)")
-    return ActionResult(
-        output="agent hook action is not yet implemented (planned for Step 11)",
-        success=True,
-    )
+async def execute_agent(
+    action: Action,
+    ctx: HookContext,
+    *,
+    agent_runner: HookAgentRunner | None = None,
+) -> ActionResult:
+    if agent_runner is None:
+        _ = ctx.expand(action.prompt)
+        logger.info(
+            "agent hook action is not yet implemented (planned for Step 11)"
+        )
+        return ActionResult(
+            output=(
+                "agent hook action is not yet implemented "
+                "(planned for Step 11)"
+            ),
+            success=True,
+        )
+
+    prompt = ctx.expand(action.prompt)
+    try:
+        result = await asyncio.wait_for(
+            agent_runner(prompt, ctx, float(action.timeout)),
+            timeout=action.timeout,
+        )
+        if isinstance(result, ActionResult):
+            return result
+        return ActionResult(output=str(result), success=True)
+    except asyncio.TimeoutError:
+        return ActionResult(
+            output=f"Hook agent action timed out after {action.timeout}s",
+            success=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - Hook 失败转结构化结果
+        return ActionResult(
+            output=f"Hook agent action failed: {exc}",
+            success=False,
+        )
 
 
-async def execute_action(action: Action, ctx: HookContext) -> ActionResult:
+async def execute_action(
+    action: Action,
+    ctx: HookContext,
+    *,
+    agent_runner: HookAgentRunner | None = None,
+) -> ActionResult:
     if action.type == "command":
         return await execute_command(action, ctx)
     if action.type == "prompt":
@@ -164,7 +205,11 @@ async def execute_action(action: Action, ctx: HookContext) -> ActionResult:
     if action.type == "http":
         return await execute_http(action, ctx)
     if action.type == "agent":
-        return await execute_agent(action, ctx)
+        return await execute_agent(
+            action,
+            ctx,
+            agent_runner=agent_runner,
+        )
     return ActionResult(
         output=f"Unknown action type: {action.type}",
         success=False,
