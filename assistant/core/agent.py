@@ -222,6 +222,7 @@ class Agent:
         recovery_state: RecoveryState | None = None,
         active_skill_tools: dict[str, tuple[str, ...]] | None = None,
         hook_engine: HookEngine | None = None,
+        mcp_instructions: list[tuple[str, str]] | None = None,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -249,6 +250,7 @@ class Agent:
             else {}
         )
         self.hook_engine = hook_engine
+        self.mcp_instructions = mcp_instructions or []
 
     def _notify(self, message: Message) -> None:
         if self.on_message is not None:
@@ -284,6 +286,7 @@ class Agent:
             instructions=self.instructions,
             memory_prompt=memory_prompt,
             skill_catalog=catalog,
+            mcp_instructions=self.mcp_instructions,
         )
         if mode == "plan":
             stable = (
@@ -311,6 +314,13 @@ class Agent:
         current_memory = self._current_memory_prompt()
         if current_memory and current_memory != initial_memory_prompt:
             parts.append(f"## Updated Auto Memory\n{current_memory}")
+
+        deferred = self.registry.get_deferred_tool_names()
+        if deferred:
+            parts.append(
+                "## Deferred Tools (use tool_search to load)\n"
+                + ", ".join(deferred)
+            )
 
         if not parts:
             return ""
@@ -403,7 +413,11 @@ class Agent:
             allowed_names = {
                 tool.name
                 for tool in self.registry.list_tools()
-                if tool.is_read_only and not tool.should_defer
+                if tool.is_read_only
+                and (
+                    not tool.should_defer
+                    or self.registry.is_discovered(tool.name)
+                )
             }
 
         whitelist = self._effective_tool_whitelist()

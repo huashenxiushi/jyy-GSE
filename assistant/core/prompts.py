@@ -101,6 +101,7 @@ USING_TOOLS_SECTION = PromptSection(
         "- 优先使用 read_file / edit_file / write_file / glob / grep，而不是用 run_shell 完成同样的文件操作。\n"
         "- 独立的只读工具调用可以并行；有副作用的工具按顺序执行。\n"
         "- 遇到可复用流程时调用 load_skill 获取完整 SOP。\n"
+        "- 若任务需要 Deferred Tools 列表中的外部（MCP）工具，先调用 tool_search 按名称或关键词加载，再调用该工具。\n"
         "- 涉及用户个人笔记、课程资料、办事攻略或归档文档时，优先调用 search_knowledge 检索 knowledge/ 个人知识库，必要时用 read_file 查看完整上下文，更新或整理笔记复用 write_file / edit_file。\n"
         "- 用户纠正偏好、表达习惯或提供当前短期焦点时，调用 save_memory 记录；不要把长篇参考资料塞进记忆层。"
     ),
@@ -220,6 +221,8 @@ def build_runtime_context(
     memory_prompt: str = "",
     skill_catalog: list[tuple[str, str]] | None = None,
     active_skills: dict[str, str] | None = None,
+    deferred_tools: list[str] | None = None,
+    mcp_instructions: list[tuple[str, str]] | None = None,
 ) -> str:
     """把每轮可能变化的内容装进单个 <system-reminder>。"""
     parts: list[str] = [
@@ -236,8 +239,23 @@ def build_runtime_context(
     if instructions.strip():
         parts.append(f"## Project Instructions\n{instructions.strip()}")
 
+    if mcp_instructions:
+        lines = ["## MCP Server Instructions"]
+        for server_name, text in mcp_instructions:
+            if not text.strip():
+                continue
+            lines.append(f"### {server_name}\n{text.strip()}")
+        if len(lines) > 1:
+            parts.append("\n\n".join(lines))
+
     if memory_prompt.strip():
         parts.append(f"## Auto Memory\n{memory_prompt.strip()}")
+
+    if deferred_tools:
+        parts.append(
+            "## Deferred Tools (use tool_search to load)\n"
+            + ", ".join(deferred_tools)
+        )
 
     if skill_catalog:
         lines = ["## Available Skills Catalog"]

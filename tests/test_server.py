@@ -23,6 +23,13 @@ from assistant.core.events import (
     ToolCallStart,
 )
 from assistant.core.hooks import HookEngine, load_hooks
+from assistant.core.mcp import (
+    MCPCallResult,
+    MCPManager,
+    MCPServerConfig,
+    MCPServerInfo,
+    MCPToolDef,
+)
 from assistant.core.tools.registry import create_default_registry
 from assistant.server.app import create_app
 
@@ -375,12 +382,15 @@ def test_tools_endpoint_lists_builtin_tools(build_client):
             "save_memory",
             "search_knowledge",
             "reindex_knowledge",
+            "tool_search",
         }
 
         read_tool = next(tool for tool in data["tools"] if tool["name"] == "read_file")
         assert read_tool["category"] == "read"
         assert read_tool["is_read_only"] is True
         assert read_tool["description"]
+        assert read_tool["deferred"] is False
+        assert read_tool["discovered"] is False
 
 
 def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
@@ -466,9 +476,9 @@ def test_ws_tool_flow_runs_react_until_final_answer(build_client, tmp_path):
 
         fake = clients[0]
         assert fake.tools_passed[0] is not None
-        assert len(fake.tools_passed[0]) == 10
+        assert len(fake.tools_passed[0]) == 11
         assert fake.tools_passed[1] is not None
-        assert len(fake.tools_passed[1]) == 10
+        assert len(fake.tools_passed[1]) == 11
         second_round_messages = fake.calls[1]
         assert any(
             message.get("role") == "tool"
@@ -552,7 +562,7 @@ def test_ws_multi_turn_react_chain(build_client, tmp_path):
 
         fake = clients[0]
         assert len(fake.calls) == 3
-        assert all(tools is not None and len(tools) == 10 for tools in fake.tools_passed)
+        assert all(tools is not None and len(tools) == 11 for tools in fake.tools_passed)
 
 
 def test_state_active_events_clear_after_committed_turn(build_client, tmp_path):
@@ -669,6 +679,7 @@ def test_mode_switch_plan_limits_tools(build_client):
             "load_skill",
             "search_knowledge",
             "reindex_knowledge",
+            "tool_search",
         }
 
         assert client.post("/api/mode", json={"mode": "default"}).json() == {
@@ -1540,12 +1551,26 @@ def test_state_changing_command_returns_409_while_generating(build_client):
                 ).status_code
                 == 409
             )
+            assert (
+                client.post(
+                    "/api/command",
+                    json={"input": "/mcp reload"},
+                ).status_code
+                == 409
+            )
             allowed = client.post(
                 "/api/command",
                 json={"input": "/status"},
             )
             assert allowed.status_code == 200
             assert allowed.json()["command_name"] == "status"
+
+            mcp_allowed = client.post(
+                "/api/command",
+                json={"input": "/mcp"},
+            )
+            assert mcp_allowed.status_code == 200
+            assert mcp_allowed.json()["command_name"] == "mcp"
 
             help_resp = client.post(
                 "/api/command",
@@ -1675,3 +1700,176 @@ def test_session_transition_hooks_fire_on_http_and_commands(build_client):
         recorded.clear()
         client.post("/api/command", json={"input": "/clear"})
         assert recorded == ["session_end", "session_start"]
+
+
+# ---------------------------------------------------------------------------
+# Step 10B：MCP 状态、热重载与延迟工具 WebSocket 闭环
+# ---------------------------------------------------------------------------
+
+
+class _FakeMCPClient:
+    def __init__(self, config: MCPServerConfig, tools: list[MCPToolDef]):
+        self.config = config
+        self.tools = tools
+        self.closed = False
+        self._instructions = f"{config.name} instructions"
+
+    async def connect(self) -> MCPServerInfo:
+        return MCPServerInfo(
+            name=self.config.name,
+            transport=self.config.transport,
+            instructions=self._instructions,
+        )
+
+    async def list_tools(self) -> list[MCPToolDef]:
+        return list(self.tools)
+
+    async def call_tool(self, name, arguments):
+        return MCPCallResult(text="mcp-pong")
+
+    async def close(self) -> None:
+        self.closed = True
+
+    @property
+    def instructions(self) -> str:
+        return self._instructions
+
+
+def _fake_mcp_manager() -> MCPManager:
+    tool = MCPToolDef(
+        name="ping",
+        description="Ping the demo MCP server",
+        input_schema={"type": "object", "properties": {}},
+        read_only_hint=True,
+    )
+    config = MCPServerConfig(
+        name="demo",
+        command="python",
+        timeout=5,
+    )
+    return MCPManager(
+        [config],
+        client_factory=lambda item: _FakeMCPClient(item, [tool]),
+    )
+
+
+def test_mcp_endpoints_and_command_without_config(build_client):
+    app, _ = build_client()
+    with TestClient(app) as client:
+        data = client.get("/api/mcp").json()
+        assert data["servers"] == []
+        assert data["deferred_count"] == 0
+        assert data["discovered_count"] == 0
+        assert data["load_error"] is None
+
+        reloaded = client.post("/api/mcp/reload")
+        assert reloaded.status_code == 200
+        assert reloaded.json()["servers"] == []
+
+        status = client.post(
+            "/api/command",
+            json={"input": "/mcp"},
+        ).json()
+        assert status["command_name"] == "mcp"
+        assert any(
+            "MCP Servers" in text for text in status["system_messages"]
+        )
+
+        reload_command = client.post(
+            "/api/command",
+            json={"input": "/mcp reload"},
+        ).json()
+        assert reload_command["state_changed"] is True
+        assert any(
+            "已重载" in text
+            for text in reload_command["system_messages"]
+        )
+
+        invalid = client.post(
+            "/api/command",
+            json={"input": "/mcp bad"},
+        ).json()
+        assert invalid["is_error"] is True
+        assert any("用法" in text for text in invalid["system_messages"])
+
+
+def test_mcp_deferred_tool_websocket_end_to_end(build_client):
+    responses = [
+        [
+            ToolCallComplete(
+                "search_1",
+                "tool_search",
+                {"query": "select:mcp__demo__ping"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [
+            ToolCallComplete("call_1", "mcp__demo__ping", {}),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="MCP 调用完成"), StreamEnd()],
+    ]
+    app, _ = build_client(
+        responses=responses,
+        mcp_manager=_fake_mcp_manager(),
+    )
+
+    with TestClient(app) as client:
+        tools = client.get("/api/tools").json()["tools"]
+        mcp_tool = next(
+            tool for tool in tools if tool["name"] == "mcp__demo__ping"
+        )
+        assert mcp_tool["deferred"] is True
+        assert mcp_tool["discovered"] is False
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json(
+                {"type": "chat", "content": "调用 ping"}
+            )
+            events = receive_until_done(websocket)
+
+        results = [
+            event for event in events if event["type"] == "tool_result"
+        ]
+        assert len(results) == 2
+        assert "Loaded 1 deferred tool" in results[0]["output"]
+        assert results[1]["output"] == "mcp-pong"
+
+        tools = client.get("/api/tools").json()["tools"]
+        mcp_tool = next(
+            tool for tool in tools if tool["name"] == "mcp__demo__ping"
+        )
+        assert mcp_tool["discovered"] is True
+
+        state = client.get("/api/mcp").json()
+        assert state["servers"][0]["name"] == "demo"
+        assert state["servers"][0]["status"] == "connected"
+        assert state["deferred_count"] == 1
+        assert state["discovered_count"] == 1
+
+        reloaded = client.post("/api/mcp/reload").json()
+        assert reloaded["deferred_count"] == 1
+        assert reloaded["discovered_count"] == 0
+        assert reloaded["errors"] == []
+
+
+def test_session_transitions_reset_discovered_mcp_tools(build_client):
+    app, _ = build_client(
+        mcp_manager=_fake_mcp_manager(),
+    )
+    with TestClient(app) as client:
+        registry = app.state.tool_registry
+        assert registry.get("mcp__demo__ping") is not None
+
+        registry.mark_discovered("mcp__demo__ping")
+        assert registry.is_discovered("mcp__demo__ping") is True
+        client.post("/api/clear")
+        assert registry.is_discovered("mcp__demo__ping") is False
+
+        registry.mark_discovered("mcp__demo__ping")
+        client.post("/api/sessions")
+        assert registry.is_discovered("mcp__demo__ping") is False
+
+        registry.mark_discovered("mcp__demo__ping")
+        client.post("/api/command", json={"input": "/clear"})
+        assert registry.is_discovered("mcp__demo__ping") is False

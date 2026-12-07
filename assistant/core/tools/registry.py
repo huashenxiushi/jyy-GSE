@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,9 +29,24 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
+        self._discovered: set[str] = set()
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
+
+    def unregister(self, name: str) -> bool:
+        removed = self._tools.pop(name, None) is not None
+        self._discovered.discard(name)
+        return removed
+
+    def unregister_prefix(self, prefix: str) -> int:
+        names = [
+            name for name in self._tools if name.startswith(prefix)
+        ]
+        for name in names:
+            self._tools.pop(name, None)
+            self._discovered.discard(name)
+        return len(names)
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
@@ -37,32 +54,149 @@ class ToolRegistry:
     def list_tools(self) -> list[Tool]:
         return list(self._tools.values())
 
-    def get_schemas(self, protocol: Literal["openai", "anthropic"]) -> list[dict[str, Any]]:
+    def mark_discovered(self, name: str) -> None:
+        if name in self._tools:
+            self._discovered.add(name)
+
+    def is_discovered(self, name: str) -> bool:
+        return name in self._discovered
+
+    def reset_discovered(self) -> None:
+        self._discovered.clear()
+
+    def get_deferred_tool_names(
+        self,
+        *,
+        include_discovered: bool = False,
+    ) -> list[str]:
+        return sorted(
+            tool.name
+            for tool in self._tools.values()
+            if tool.should_defer
+            and (include_discovered or tool.name not in self._discovered)
+        )
+
+    def find_deferred_tools_by_names(
+        self,
+        names: Sequence[str],
+    ) -> list[Tool]:
+        deferred = [
+            tool
+            for tool in self._tools.values()
+            if tool.should_defer
+        ]
+        matched: list[Tool] = []
+        seen: set[str] = set()
+
+        for raw_name in names:
+            requested = raw_name.strip()
+            if not requested:
+                continue
+            exact = self._tools.get(requested)
+            candidates: list[Tool] = []
+            if exact is not None and exact.should_defer:
+                candidates = [exact]
+            else:
+                for tool in deferred:
+                    short = tool.name.split("__")[-1]
+                    remote = getattr(tool, "remote_name", None)
+                    if (
+                        short == requested
+                        or remote == requested
+                        or tool.name.endswith(f"__{requested}")
+                    ):
+                        candidates.append(tool)
+            if len(candidates) != 1:
+                continue
+            tool = candidates[0]
+            if tool.name not in seen:
+                seen.add(tool.name)
+                matched.append(tool)
+        return matched
+
+    def search_deferred_tools(
+        self,
+        query: str,
+        max_results: int = 5,
+    ) -> list[Tool]:
+        normalized = (query or "").strip().lower()
+        if not normalized:
+            return []
+        tokens = [
+            token
+            for token in re.split(r"[\s_-]+", normalized)
+            if token
+        ]
+
+        scored: list[tuple[int, Tool]] = []
+        for tool in self._tools.values():
+            if not tool.should_defer:
+                continue
+            name = tool.name.lower()
+            description = tool.description.lower()
+            schema = tool.get_input_schema()
+            properties = schema.get("properties", {})
+            param_names = " ".join(
+                str(key).lower()
+                for key in (
+                    properties if isinstance(properties, dict) else {}
+                )
+            )
+
+            score = 0
+            if normalized in name:
+                score += 10
+            if normalized in description:
+                score += 5
+            for token in tokens:
+                if token in name:
+                    score += 3
+                if token in description:
+                    score += 2
+                if token in param_names:
+                    score += 1
+            if score > 0:
+                scored.append((score, tool))
+
+        scored.sort(key=lambda item: (-item[0], item[1].name))
+        return [
+            tool for _score, tool in scored[: max(1, max_results)]
+        ]
+
+    @staticmethod
+    def format_schema(
+        tool: Tool,
+        protocol: Literal["openai", "anthropic"],
+    ) -> dict[str, Any]:
+        if protocol == "openai":
+            return {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.get_input_schema(),
+                },
+            }
+        if protocol == "anthropic":
+            return {
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.get_input_schema(),
+            }
+        raise ValueError(f"Unsupported protocol: {protocol}")
+
+    def get_schemas(
+        self,
+        protocol: Literal["openai", "anthropic"],
+    ) -> list[dict[str, Any]]:
         schemas: list[dict[str, Any]] = []
         for tool in self._tools.values():
-            if tool.should_defer:
+            if (
+                tool.should_defer
+                and tool.name not in self._discovered
+            ):
                 continue
-            if protocol == "openai":
-                schemas.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.get_input_schema(),
-                        },
-                    }
-                )
-            elif protocol == "anthropic":
-                schemas.append(
-                    {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.get_input_schema(),
-                    }
-                )
-            else:
-                raise ValueError(f"Unsupported protocol: {protocol}")
+            schemas.append(self.format_schema(tool, protocol))
         return schemas
 
     async def execute_tool(

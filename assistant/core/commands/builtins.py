@@ -215,6 +215,21 @@ async def _hooks(ctx: CommandContext) -> None:
     await ctx.controller.emit_system_message("\n".join(lines))
 
 
+async def _mcp(ctx: CommandContext) -> None:
+    action = ctx.args.strip().lower()
+    if not action:
+        await ctx.controller.emit_system_message(
+            await ctx.controller.get_mcp_text()
+        )
+        return
+    if action == "reload":
+        message = await ctx.controller.reload_mcp()
+        ctx.controller.mark_state_changed()
+        await ctx.controller.emit_system_message(message)
+        return
+    raise CommandError("用法: /mcp [reload]")
+
+
 BUILTIN_COMMANDS: tuple[Command, ...] = (
     Command(
         name="help",
@@ -296,6 +311,13 @@ BUILTIN_COMMANDS: tuple[Command, ...] = (
         handler=_hooks,
         aliases=("hook",),
         usage="/hooks [reload]",
+    ),
+    Command(
+        name="mcp",
+        description="查看 MCP Server 脱敏状态与延迟工具数量；reload 重连。",
+        type=CommandType.LOCAL,
+        handler=_mcp,
+        usage="/mcp [reload]",
     ),
 )
 

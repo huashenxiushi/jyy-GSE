@@ -51,6 +51,7 @@ from assistant.core.skills.loader import SkillLoader
 from assistant.core.tools.base import Tool, ToolResult
 from assistant.core.tools.load_skill import LoadSkillTool
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
+from assistant.core.tools.tool_search import ToolSearchTool
 
 
 class ScriptedClient(LLMClient):
@@ -1369,3 +1370,132 @@ async def test_manual_compact_triggers_compact_hook(tmp_path):
     hook_events = agent._drain_hook_events()
     assert [event.hook_id for event in hook_events] == ["compact-note"]
     assert agent.hook_engine.consume_prompt_messages() == ["COMPACTED"]
+
+
+# ---------------------------------------------------------------------------
+# Step 10A：ToolSearch 延迟加载与 plan 模式
+# ---------------------------------------------------------------------------
+
+
+class _AgentEmptyParams(BaseModel):
+    pass
+
+
+class _AgentDeferredTool(Tool):
+    params_model = _AgentEmptyParams
+    should_defer = True
+
+    def __init__(
+        self,
+        name: str,
+        description: str,
+        category: str = "read",
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.description = description
+        self.category = category
+
+    async def execute(self, params: BaseModel) -> ToolResult:
+        return ToolResult(output="pong")
+
+
+def _agent_schema_names(schemas: list[dict[str, Any]]) -> set[str]:
+    return {
+        schema.get("function", {}).get("name", schema.get("name", ""))
+        for schema in schemas
+    }
+
+
+async def test_tool_search_loads_deferred_schema_next_turn(tmp_path):
+    registry = create_default_registry(tmp_path)
+    registry.register(
+        ToolSearchTool(
+            registry,
+            protocol_getter=lambda: "openai",
+            work_dir=tmp_path,
+        )
+    )
+    registry.register(
+        _AgentDeferredTool(
+            "mcp__demo__ping",
+            "Deferred ping tool for MCP demo",
+        )
+    )
+    responses = [
+        [
+            ToolCallComplete(
+                "search_1",
+                "tool_search",
+                {"query": "select:mcp__demo__ping"},
+            ),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [
+            ToolCallComplete("call_1", "mcp__demo__ping", {}),
+            StreamEnd(finish_reason="tool_calls"),
+        ],
+        [TextDelta(text="完成"), StreamEnd()],
+    ]
+    client = ScriptedClient(make_provider(), responses)
+    agent = Agent(
+        client,
+        registry,
+        "openai",
+        use_structured_prompt=True,
+        work_dir=tmp_path,
+    )
+
+    events = await collect_events(agent, make_conversation("调用 ping"))
+
+    first_names = _agent_schema_names(client.tools_passed[0] or [])
+    assert "tool_search" in first_names
+    assert "mcp__demo__ping" not in first_names
+
+    first_message = client.calls[0][0]["content"]
+    assert "## Deferred Tools" in first_message
+    assert "mcp__demo__ping" in first_message
+    assert '"inputSchema"' not in first_message
+
+    second_names = _agent_schema_names(client.tools_passed[1] or [])
+    assert "mcp__demo__ping" in second_names
+    assert "## Deferred Tools" not in client.calls[1][0]["content"]
+
+    results = [
+        event for event in events if isinstance(event, AgentToolResult)
+    ]
+    assert "Loaded 1 deferred tool" in results[0].output
+    assert "mcp__demo__ping" in results[0].output
+    assert results[1].output == "pong"
+    assert isinstance(events[-1], AgentLoopComplete)
+    assert events[-1].stop_reason == "completed"
+
+
+def test_plan_mode_reveals_only_discovered_readonly_deferred(tmp_path):
+    registry = create_default_registry(tmp_path)
+    registry.register(
+        _AgentDeferredTool("mcp__demo__read", "Read tool", "read")
+    )
+    registry.register(
+        _AgentDeferredTool(
+            "mcp__demo__write",
+            "Write tool",
+            "command",
+        )
+    )
+    agent = Agent(
+        ScriptedClient(make_provider(), []),
+        registry,
+        "openai",
+        work_dir=tmp_path,
+    )
+
+    hidden = _agent_schema_names(agent._active_schemas("plan"))
+    assert "mcp__demo__read" not in hidden
+    assert "mcp__demo__write" not in hidden
+
+    registry.mark_discovered("mcp__demo__read")
+    registry.mark_discovered("mcp__demo__write")
+    visible = _agent_schema_names(agent._active_schemas("plan"))
+    assert "mcp__demo__read" in visible
+    assert "mcp__demo__write" not in visible

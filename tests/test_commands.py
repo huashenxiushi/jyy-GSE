@@ -79,6 +79,12 @@ class FakeController:
     async def reload_hooks(self) -> str:
         return "hooks reloaded"
 
+    async def get_mcp_text(self) -> str:
+        return "MCP STATUS"
+
+    async def reload_mcp(self) -> str:
+        return "MCP RELOADED"
+
     async def run_fork_skill(self, skill, args: str) -> str:
         self.fork_result = f"FORK:{skill.name}:{args}"
         return self.fork_result
@@ -435,6 +441,19 @@ async def test_memory_permission_status_skills_hooks_commands(tmp_path):
 
     _result, controller = await _dispatch("/hooks reload")
     assert "hooks reloaded" in controller.system_messages[0]
+
+
+async def test_mcp_command_status_reload_and_invalid_argument():
+    _result, controller = await _dispatch("/mcp")
+    assert controller.system_messages == ["MCP STATUS"]
+
+    reloaded, reload_controller = await _dispatch("/mcp reload")
+    assert "MCP RELOADED" in reload_controller.system_messages[0]
+    assert reloaded.state_changed is True
+
+    invalid, invalid_controller = await _dispatch("/mcp bad")
+    assert invalid.is_error is True
+    assert "用法" in invalid_controller.system_messages[0]
 
 
 async def test_unknown_and_empty_command_errors():

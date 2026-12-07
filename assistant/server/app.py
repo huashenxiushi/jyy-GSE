@@ -57,6 +57,11 @@ from assistant.core.hooks import (
 )
 from assistant.core.memory.instructions import load_instructions
 from assistant.core.memory.store import MemoryStore
+from assistant.core.mcp import (
+    MCPConfigError,
+    MCPManager,
+    load_mcp_configs_from_files,
+)
 from assistant.core.permissions import (
     PermissionChecker,
     PermissionMode,
@@ -69,6 +74,7 @@ from assistant.core.skills.parser import SkillDef, SkillValidationError
 from assistant.core.tools.load_skill import LoadSkillTool
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
 from assistant.core.tools.save_memory import SaveMemoryTool
+from assistant.core.tools.tool_search import ToolSearchTool
 from assistant.integrations.knowledge import (
     KnowledgeBaseService,
     ReindexKnowledgeTool,
@@ -162,6 +168,8 @@ def create_app(
     command_registry: CommandRegistry | None = None,
     hook_engine: HookEngine | None = None,
     hooks_dir: str | Path | None = None,
+    mcp_manager: MCPManager | None = None,
+    mcp_config_path: str | Path | None = None,
 ) -> FastAPI:
     """应用工厂：所有依赖可注入，便于无 Key 单元测试。"""
     if config is None:
@@ -277,6 +285,14 @@ def create_app(
         registry.register(
             ReindexKnowledgeTool(knowledge_service, work_dir=project_root)
         )
+    if registry.get("tool_search") is None:
+        registry.register(
+            ToolSearchTool(
+                registry,
+                protocol_getter=_current_protocol,
+                work_dir=project_root,
+            )
+        )
 
     # 启动期严格校验 Skill 白名单引用的工具均已注册。
     skill_loader.validate_tools(registry)
@@ -312,6 +328,22 @@ def create_app(
 
     skill_executor.hook_engine = hook_engine
 
+    mcp_manager_injected = mcp_manager is not None
+    if mcp_manager is None:
+        mcp_manager = MCPManager()
+
+    def _load_mcp_configs():
+        user_mcp = (
+            Path(mcp_config_path).expanduser().resolve()
+            if mcp_config_path is not None
+            else user_root / "mcp.yaml"
+        )
+        return load_mcp_configs_from_files(
+            user_mcp,
+            project_root / ".assistant" / "mcp.yaml",
+            project_root / ".assistant" / "mcp.local.yaml",
+        )
+
     if command_registry is None:
         command_registry = CommandRegistry()
         register_builtin_commands(command_registry)
@@ -344,6 +376,25 @@ def create_app(
             ),
         )
         app.state.hook_engine.drain_notifications()
+
+        if app.state.mcp_manager is not None:
+            try:
+                if not app.state.mcp_manager_injected:
+                    app.state.mcp_manager.load_configs(
+                        _load_mcp_configs()
+                    )
+                mcp_result = (
+                    await app.state.mcp_manager.register_all_tools(
+                        app.state.tool_registry
+                    )
+                )
+                if mcp_result.errors:
+                    app.state.mcp_load_error = "; ".join(
+                        mcp_result.errors
+                    )
+            except Exception as exc:  # noqa: BLE001 - MCP 失败不阻断启动
+                app.state.mcp_load_error = str(exc)
+
         try:
             yield
         finally:
@@ -374,6 +425,7 @@ def create_app(
             )
             app.state.hook_engine.drain_notifications()
             await app.state.hook_engine.aclose()
+            await app.state.mcp_manager.shutdown()
             await app.state.client.aclose()
             app.state.knowledge_service.close()
 
@@ -407,6 +459,9 @@ def create_app(
     app.state.hook_engine = hook_engine
     app.state.hook_load_error = hook_load_error
     app.state.running_command = False
+    app.state.mcp_manager = mcp_manager
+    app.state.mcp_load_error: str | None = None
+    app.state.mcp_manager_injected = mcp_manager_injected
     app.state.total_usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -425,6 +480,7 @@ def create_app(
         app.state.permission_checker.clear_session_allows()
         app.state.active_skills.clear()
         app.state.active_skill_tools.clear()
+        app.state.tool_registry.reset_discovered()
         _reset_compression_state()
         app.state.total_usage = {
             "input_tokens": 0,
@@ -469,6 +525,7 @@ def create_app(
 
     @app.get("/api/tools")
     async def tools() -> dict:
+        registry: ToolRegistry = app.state.tool_registry
         return {
             "tools": [
                 {
@@ -476,8 +533,10 @@ def create_app(
                     "description": tool.description,
                     "category": tool.category,
                     "is_read_only": tool.is_read_only,
+                    "deferred": tool.should_defer,
+                    "discovered": registry.is_discovered(tool.name),
                 }
-                for tool in app.state.tool_registry.list_tools()
+                for tool in registry.list_tools()
             ]
         }
 
@@ -572,6 +631,26 @@ def create_app(
             ],
             "load_error": app.state.hook_load_error,
         }
+
+    @app.get("/api/mcp")
+    async def mcp_status() -> dict:
+        return _mcp_status_payload()
+
+    @app.post("/api/mcp/reload")
+    async def mcp_reload() -> dict:
+        if _is_generating(app):
+            raise HTTPException(
+                status_code=409,
+                detail="正在生成回复或执行命令，请等待或点击停止",
+            )
+        try:
+            result = await _reload_mcp_manager()
+        except MCPConfigError as exc:
+            app.state.mcp_load_error = str(exc)
+            return _mcp_status_payload()
+        payload = _mcp_status_payload()
+        payload["errors"] = result.errors
+        return payload
 
     @app.get("/api/knowledge")
     async def list_knowledge() -> dict:
@@ -889,7 +968,7 @@ def create_app(
         stripped_args = args.strip()
         if primary == "help":
             return True
-        if primary in {"status", "memory", "skills", "hooks"}:
+        if primary in {"status", "memory", "skills", "hooks", "mcp"}:
             return not stripped_args
         if primary == "permission":
             return not stripped_args
@@ -912,6 +991,49 @@ def create_app(
             "fork_result": result.fork_result,
             "is_error": result.is_error,
         }
+
+    def _mcp_status_payload() -> dict[str, Any]:
+        manager: MCPManager = app.state.mcp_manager
+        registry: ToolRegistry = app.state.tool_registry
+        deferred_names = registry.get_deferred_tool_names(
+            include_discovered=True
+        )
+        discovered = [
+            name
+            for name in deferred_names
+            if registry.is_discovered(name)
+        ]
+        return {
+            "servers": [
+                {
+                    "name": status.name,
+                    "transport": status.transport,
+                    "status": status.status,
+                    "tool_names": list(status.tool_names),
+                    "error": status.error,
+                }
+                for status in manager.list_server_statuses()
+            ],
+            "deferred_count": len(deferred_names),
+            "discovered_count": len(discovered),
+            "load_error": app.state.mcp_load_error,
+        }
+
+    async def _reload_mcp_manager():
+        manager: MCPManager = app.state.mcp_manager
+        configs = (
+            manager.configs
+            if app.state.mcp_manager_injected
+            else _load_mcp_configs()
+        )
+        result = await manager.reload(
+            app.state.tool_registry,
+            configs,
+        )
+        app.state.mcp_load_error = (
+            "; ".join(result.errors) if result.errors else None
+        )
+        return result
 
     class _WebCommandController:
         """把命令控制协议桥接到 FastAPI / WebSocket 状态。"""
@@ -1086,6 +1208,44 @@ def create_app(
             await old_engine.aclose()
             return f"已重载 {len(new_engine.hooks)} 个 Hook。"
 
+        async def get_mcp_text(self) -> str:
+            payload = _mcp_status_payload()
+            lines = ["## MCP Servers"]
+            if not payload["servers"]:
+                lines.append("（未配置 MCP Server）")
+            for status in payload["servers"]:
+                line = (
+                    f"- {status['name']} [{status['transport']}] "
+                    f"{status['status']} "
+                    f"tools={len(status['tool_names'])}"
+                )
+                if status["error"]:
+                    line += f" error={status['error']}"
+                lines.append(line)
+            lines.append(
+                "\nDeferred tools: "
+                f"{payload['deferred_count']}, "
+                f"discovered: {payload['discovered_count']}"
+            )
+            if payload["load_error"]:
+                lines.append(f"Load error: {payload['load_error']}")
+            return "\n".join(lines)
+
+        async def reload_mcp(self) -> str:
+            try:
+                result = await _reload_mcp_manager()
+            except MCPConfigError as exc:
+                raise CommandError(
+                    f"MCP 配置加载失败（已保留旧连接）: {exc}"
+                ) from exc
+            lines = [
+                f"已重载 {len(result.servers)} 个 MCP Server，"
+                f"注册 {len(result.tools)} 个工具。"
+            ]
+            if result.errors:
+                lines.append("错误: " + "; ".join(result.errors))
+            return "\n".join(lines)
+
         async def run_fork_skill(self, skill: SkillDef, args: str) -> str:
             app.state.running_command = True
             try:
@@ -1159,6 +1319,9 @@ def create_app(
             recovery_state=app.state.recovery_state,
             active_skill_tools=app.state.active_skill_tools,
             hook_engine=app.state.hook_engine,
+            mcp_instructions=(
+                app.state.mcp_manager.get_server_instructions()
+            ),
         )
 
         user_message = conversation_manager.add_user_message(content)

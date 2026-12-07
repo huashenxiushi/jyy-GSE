@@ -11,6 +11,10 @@ from pydantic import BaseModel
 
 from assistant.core.tools.base import MAX_OUTPUT_CHARS, Tool, ToolResult
 from assistant.core.tools.registry import ToolRegistry, create_default_registry
+from assistant.core.tools.tool_search import (
+    ToolSearchParams,
+    ToolSearchTool,
+)
 
 
 class _EmptyParams(BaseModel):
@@ -286,3 +290,137 @@ async def test_registry_truncates_long_output(registry, tmp_path):
     assert len(result.output) > MAX_OUTPUT_CHARS
     assert result.output.startswith("1\txxx")
     assert "truncated, total" in result.output
+
+
+# ---------------------------------------------------------------------------
+# Step 10A：延迟工具发现、检索与 tool_search
+# ---------------------------------------------------------------------------
+
+
+class _NamedDeferredTool(Tool):
+    params_model = _EmptyParams
+    should_defer = True
+
+    def __init__(
+        self,
+        name: str,
+        description: str,
+        category: str = "read",
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.description = description
+        self.category = category
+
+    async def execute(self, params: BaseModel) -> ToolResult:
+        return ToolResult(output=self.name)
+
+
+def _schema_names(registry: ToolRegistry, protocol: str) -> set[str]:
+    if protocol == "openai":
+        return {
+            item["function"]["name"]
+            for item in registry.get_schemas(protocol)
+        }
+    return {item["name"] for item in registry.get_schemas(protocol)}
+
+
+def test_registry_discovered_lifecycle_and_prefix_cleanup():
+    registry = ToolRegistry()
+    registry.register(_DeferredTool())
+
+    assert registry.get_deferred_tool_names() == ["deferred_tool"]
+    assert "deferred_tool" not in _schema_names(registry, "openai")
+
+    registry.mark_discovered("deferred_tool")
+    assert registry.is_discovered("deferred_tool") is True
+    assert "deferred_tool" in _schema_names(registry, "openai")
+    assert "deferred_tool" in _schema_names(registry, "anthropic")
+    assert registry.get_deferred_tool_names() == []
+    assert registry.get_deferred_tool_names(include_discovered=True) == [
+        "deferred_tool"
+    ]
+
+    registry.reset_discovered()
+    assert "deferred_tool" not in _schema_names(registry, "openai")
+
+    registry.mark_discovered("deferred_tool")
+    assert registry.unregister_prefix("deferred") == 1
+    assert registry.is_discovered("deferred_tool") is False
+    assert registry.unregister("deferred_tool") is False
+    assert registry.get_deferred_tool_names() == []
+
+
+def test_registry_search_and_find_deferred_tools():
+    registry = ToolRegistry()
+    for tool in (
+        _NamedDeferredTool(
+            "mcp__demo__ping",
+            "Ping a demo service",
+        ),
+        _NamedDeferredTool(
+            "mcp__other__ping",
+            "Ping another service",
+        ),
+        _NamedDeferredTool(
+            "mcp__demo__search",
+            "Search demo records with filters",
+        ),
+    ):
+        registry.register(tool)
+
+    assert [tool.name for tool in registry.search_deferred_tools("ping")] == [
+        "mcp__demo__ping",
+        "mcp__other__ping",
+    ]
+    assert [
+        tool.name for tool in registry.search_deferred_tools("search")
+    ] == ["mcp__demo__search"]
+    assert registry.search_deferred_tools("zzzzz") == []
+
+    assert [
+        tool.name
+        for tool in registry.find_deferred_tools_by_names(
+            ["mcp__demo__ping", "search"]
+        )
+    ] == ["mcp__demo__ping", "mcp__demo__search"]
+    assert registry.find_deferred_tools_by_names(["ping"]) == []
+
+
+async def test_tool_search_select_keyword_and_protocol_switching(tmp_path):
+    registry = ToolRegistry()
+    registry.register(
+        _NamedDeferredTool("mcp__demo__ping", "Ping demo")
+    )
+    registry.register(
+        _NamedDeferredTool("mcp__demo__search", "Search demo")
+    )
+    protocol = {"value": "openai"}
+    search_tool = ToolSearchTool(
+        registry,
+        protocol_getter=lambda: protocol["value"],
+        work_dir=tmp_path,
+    )
+    registry.register(search_tool)
+
+    openai_result = await search_tool.execute(
+        ToolSearchParams(query="select:mcp__demo__ping")
+    )
+    assert openai_result.is_error is False
+    assert '"function"' in openai_result.output
+    assert registry.is_discovered("mcp__demo__ping") is True
+    assert "mcp__demo__ping" in _schema_names(registry, "openai")
+
+    protocol["value"] = "anthropic"
+    anthropic_result = await search_tool.execute(
+        ToolSearchParams(query="search")
+    )
+    assert '"input_schema"' in anthropic_result.output
+    assert registry.is_discovered("mcp__demo__search") is True
+    assert "mcp__demo__search" in _schema_names(registry, "anthropic")
+
+    missing = await search_tool.execute(
+        ToolSearchParams(query="select:mcp__demo__missing")
+    )
+    assert missing.is_error is False
+    assert "延迟工具" in missing.output

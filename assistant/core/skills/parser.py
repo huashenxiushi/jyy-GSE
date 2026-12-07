@@ -18,7 +18,7 @@ SkillSource = Literal["project", "user", "builtin"]
 SkillMode = Literal["inline", "fork"]
 SkillContextMode = Literal["full", "recent", "none"]
 
-SYSTEM_EXEMPT_TOOLS = frozenset({"load_skill"})
+SYSTEM_EXEMPT_TOOLS = frozenset({"load_skill", "tool_search"})
 """系统级工具：永远不受 Skill 白名单收窄影响。"""
 
 
