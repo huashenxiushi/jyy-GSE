@@ -2295,7 +2295,11 @@ def test_create_session_reuses_empty_current_session(build_client):
 
         # 当前会话没有任何消息时，多次点击新会话应保持原会话不重复创建
         first_reuse = client.post("/api/sessions").json()
-        assert first_reuse == {"session_id": initial_id, "reused": True}
+        assert first_reuse == {
+            "session_id": initial_id,
+            "reused": True,
+            "project_id": None,
+        }
 
         cmd_reuse = client.post(
             "/api/command", json={"input": "/session new"}
@@ -2320,6 +2324,7 @@ def test_create_session_reuses_empty_current_session(build_client):
         assert reused_existing == {
             "session_id": created["session_id"],
             "reused": True,
+            "project_id": None,
         }
         assert len(client.get("/api/sessions").json()["sessions"]) == 2
 
@@ -2460,3 +2465,163 @@ def test_switch_session_while_model_is_generating(build_client):
             assert loaded_a["messages"][1]["content"] == "".join(
                 f"A{i}" for i in range(12)
             )
+
+
+def test_projects_and_session_pin_assign_endpoints(build_client, tmp_path):
+    app, _ = build_client(
+        events=[TextDelta(text="收到"), StreamEnd(input_tokens=4, output_tokens=2)]
+    )
+    repo_dir = tmp_path / "demo_proj"
+    repo_dir.mkdir()
+
+    with TestClient(app) as client:
+        initial_id = client.get("/api/state").json()["session_id"]
+
+        # 非法目录与空项目名返回 400
+        assert (
+            client.post(
+                "/api/projects",
+                json={"name": "无效", "path": str(tmp_path / "does_not_exist")},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post("/api/projects", json={"name": "", "path": ""}).status_code
+            == 400
+        )
+
+        # 创建绑定目录的项目
+        created_proj = client.post(
+            "/api/projects",
+            json={"name": "我的仓库", "path": str(repo_dir)},
+        )
+        assert created_proj.status_code == 200
+        project = created_proj.json()["project"]
+        pid = project["project_id"]
+        assert project["name"] == "我的仓库"
+        assert project["path"] == str(repo_dir.resolve())
+
+        # GET /api/projects 与 /api/sessions 均包含项目列表
+        assert [p["project_id"] for p in client.get("/api/projects").json()["projects"]] == [pid]
+        assert [p["project_id"] for p in client.get("/api/sessions").json()["projects"]] == [pid]
+
+        # 在该项目下新建会话：不会误复用「最近」的空会话
+        proj_session_resp = client.post("/api/sessions", json={"project_id": pid})
+        assert proj_session_resp.status_code == 200
+        proj_session_id = proj_session_resp.json()["session_id"]
+        assert proj_session_resp.json()["reused"] is False
+        assert proj_session_resp.json()["project_id"] == pid
+        assert proj_session_id != initial_id
+
+        # 在同项目下再次点击新建，直接复用当前空闲空会话
+        proj_reuse = client.post("/api/sessions", json={"project_id": pid}).json()
+        assert proj_reuse == {
+            "session_id": proj_session_id,
+            "reused": True,
+            "project_id": pid,
+        }
+
+        # 置顶与归类会话
+        patched = client.patch(
+            f"/api/sessions/{initial_id}",
+            json={"pinned": True, "project_id": pid},
+        )
+        assert patched.status_code == 200
+        assert patched.json() == {
+            "session_id": initial_id,
+            "pinned": True,
+            "project_id": pid,
+        }
+
+        # 未知会话或未知项目返回 404
+        assert (
+            client.patch("/api/sessions/missing-id", json={"pinned": True}).status_code
+            == 404
+        )
+        assert (
+            client.patch(
+                f"/api/sessions/{initial_id}",
+                json={"project_id": "proj-unknown"},
+            ).status_code
+            == 404
+        )
+
+        # 删除项目仅解绑会话，不删除会话本身
+        assert client.delete(f"/api/projects/{pid}").status_code == 200
+        assert client.delete(f"/api/projects/{pid}").status_code == 404
+        sessions = {
+            s["session_id"]: s for s in client.get("/api/sessions").json()["sessions"]
+        }
+        assert initial_id in sessions
+        assert proj_session_id in sessions
+        assert sessions[initial_id]["pinned"] is True
+        assert sessions[initial_id]["project_id"] is None
+        assert sessions[proj_session_id]["project_id"] is None
+
+
+def test_project_bound_local_directory_scopes_tools_and_state(
+    build_client,
+    tmp_path,
+):
+    other_repo = tmp_path / "external_repo"
+    other_repo.mkdir()
+    (other_repo / "other_secret.txt").write_text(
+        "BOUND-REPO-CONTENT-42\n",
+        encoding="utf-8",
+    )
+
+    app, _ = build_client(
+        responses=[
+            [
+                ToolCallStart(tool_id="call_read_1", tool_name="read_file"),
+                ToolCallComplete(
+                    tool_id="call_read_1",
+                    tool_name="read_file",
+                    arguments={"file_path": "other_secret.txt"},
+                ),
+                StreamEnd(input_tokens=10, output_tokens=8),
+            ],
+            [
+                TextDelta(text="已读取外部仓库文件"),
+                StreamEnd(input_tokens=18, output_tokens=6),
+            ],
+        ]
+    )
+
+    with TestClient(app) as client:
+        default_state = client.get("/api/state").json()
+        default_session_id = default_state["session_id"]
+        default_work_dir = default_state["work_dir"]
+        assert default_state["project"] is None
+        assert Path(default_work_dir).resolve() != other_repo.resolve()
+
+        # 创建绑定到 external_repo 的项目，并在其中新建会话
+        proj = client.post(
+            "/api/projects",
+            json={"name": "ExternalRepo", "path": str(other_repo)},
+        ).json()["project"]
+        proj_session_id = client.post(
+            "/api/sessions",
+            json={"project_id": proj["project_id"]},
+        ).json()["session_id"]
+
+        scoped_state = client.get("/api/state").json()
+        assert scoped_state["session_id"] == proj_session_id
+        assert scoped_state["work_dir"] == str(other_repo.resolve())
+        assert scoped_state["project"]["project_id"] == proj["project_id"]
+
+        # 在该项目会话中执行 read_file("other_secret.txt")，应从绑定的 external_repo 读取
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({"type": "chat", "content": "读一下 other_secret.txt"})
+            events = receive_until_done(websocket)
+
+        tool_results = [e for e in events if e["type"] == "tool_result"]
+        assert len(tool_results) == 1
+        assert tool_results[0]["is_error"] is False
+        assert "BOUND-REPO-CONTENT-42" in tool_results[0]["output"]
+
+        # 切回未绑定项目的默认会话，工作目录立刻恢复默认 project_root
+        assert client.post(f"/api/sessions/{default_session_id}/load").status_code == 200
+        restored_state = client.get("/api/state").json()
+        assert restored_state["work_dir"] == default_work_dir
+        assert restored_state["project"] is None

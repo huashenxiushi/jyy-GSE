@@ -22,6 +22,8 @@ from assistant.core.conversation import (
 DEFAULT_SESSIONS_DIR = Path(".assistant/sessions")
 COMPACT_BOUNDARY_TYPE = "compact_boundary"
 _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+_META_FILENAME = "_meta.json"
+_UNSET = object()
 
 
 def generate_session_id() -> str:
@@ -131,12 +133,24 @@ def record_to_message(line: str) -> tuple[Message, float] | None:
 
 
 @dataclass(frozen=True)
+class ProjectRecord:
+    """项目分组（可选绑定独立本地代码目录）。"""
+
+    project_id: str
+    name: str
+    path: str = ""
+    created_at: float = 0.0
+
+
+@dataclass(frozen=True)
 class SessionSummary:
     session_id: str
     title: str
     message_count: int
     created_at: float
     updated_at: float
+    pinned: bool = False
+    project_id: str | None = None
 
 
 def _parse_compact_boundary(
@@ -280,12 +294,183 @@ class Session:
 
 
 class SessionManager:
-    """管理 `.assistant/sessions/*.jsonl`，无独立 meta 文件。"""
+    """管理 `.assistant/sessions/*.jsonl` 与轻量化 `_meta.json` 置顶/项目元数据。"""
 
     def __init__(self, sessions_dir: str | Path = DEFAULT_SESSIONS_DIR) -> None:
         self.sessions_dir = Path(sessions_dir)
 
-    def create_session(self) -> Session:
+    @property
+    def _meta_path(self) -> Path:
+        return self.sessions_dir / _META_FILENAME
+
+    def _read_meta(self) -> dict[str, Any]:
+        if not self._meta_path.is_file():
+            return {"projects": [], "sessions": {}}
+        try:
+            raw = json.loads(self._meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"projects": [], "sessions": {}}
+        if not isinstance(raw, dict):
+            return {"projects": [], "sessions": {}}
+        projects = raw.get("projects")
+        sessions = raw.get("sessions")
+        return {
+            "projects": projects if isinstance(projects, list) else [],
+            "sessions": sessions if isinstance(sessions, dict) else {},
+        }
+
+    def _write_meta(self, data: dict[str, Any]) -> None:
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self._meta_path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(self._meta_path)
+
+    def list_projects(self) -> list[ProjectRecord]:
+        meta = self._read_meta()
+        records: list[ProjectRecord] = []
+        for item in meta["projects"]:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("project_id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not pid or not name:
+                continue
+            records.append(
+                ProjectRecord(
+                    project_id=pid,
+                    name=name,
+                    path=str(item.get("path") or ""),
+                    created_at=float(item.get("created_at") or 0.0),
+                )
+            )
+        return records
+
+    def get_project(self, project_id: str) -> ProjectRecord | None:
+        for record in self.list_projects():
+            if record.project_id == project_id:
+                return record
+        return None
+
+    def create_project(self, name: str = "", path: str = "") -> ProjectRecord:
+        clean_path = (path or "").strip()
+        resolved_path = ""
+        if clean_path:
+            candidate = Path(clean_path).expanduser().resolve()
+            if not candidate.is_dir():
+                raise ValueError(f"本地目录不存在或不是文件夹: {clean_path}")
+            resolved_path = str(candidate)
+
+        clean_name = (name or "").strip()
+        if not clean_name and resolved_path:
+            clean_name = Path(resolved_path).name
+        if not clean_name:
+            raise ValueError("项目名称不能为空")
+
+        meta = self._read_meta()
+        project_id = f"proj-{secrets.token_hex(4)}"
+        record = ProjectRecord(
+            project_id=project_id,
+            name=clean_name[:60],
+            path=resolved_path,
+            created_at=time.time(),
+        )
+        meta["projects"].append(
+            {
+                "project_id": record.project_id,
+                "name": record.name,
+                "path": record.path,
+                "created_at": record.created_at,
+            }
+        )
+        self._write_meta(meta)
+        return record
+
+    def delete_project(self, project_id: str) -> bool:
+        meta = self._read_meta()
+        before = len(meta["projects"])
+        meta["projects"] = [
+            item
+            for item in meta["projects"]
+            if not (
+                isinstance(item, dict)
+                and item.get("project_id") == project_id
+            )
+        ]
+        if len(meta["projects"]) == before:
+            return False
+
+        # 删除项目只解绑其下会话，使其回到「最近」，绝不删聊天记录。
+        for entry in meta["sessions"].values():
+            if (
+                isinstance(entry, dict)
+                and entry.get("project_id") == project_id
+            ):
+                entry["project_id"] = None
+        self._write_meta(meta)
+        return True
+
+    def get_session_meta(self, session_id: str) -> dict[str, Any]:
+        meta = self._read_meta()
+        raw = meta["sessions"].get(session_id)
+        if not isinstance(raw, dict):
+            return {"pinned": False, "project_id": None}
+        project_id = raw.get("project_id")
+        if project_id is not None and self.get_project(str(project_id)) is None:
+            project_id = None
+        return {
+            "pinned": bool(raw.get("pinned", False)),
+            "project_id": str(project_id) if project_id else None,
+        }
+
+    def update_session_meta(
+        self,
+        session_id: str,
+        *,
+        pinned: bool | None = None,
+        project_id: Any = _UNSET,
+    ) -> dict[str, Any]:
+        if self.get_session(session_id) is None:
+            raise FileNotFoundError(f"Session not found: {session_id}")
+
+        meta = self._read_meta()
+        entry = meta["sessions"].get(session_id)
+        if not isinstance(entry, dict):
+            entry = {"pinned": False, "project_id": None}
+
+        if pinned is not None:
+            entry["pinned"] = bool(pinned)
+
+        if project_id is not _UNSET:
+            if project_id is None or str(project_id).strip() == "":
+                entry["project_id"] = None
+            else:
+                pid = str(project_id).strip()
+                valid_ids = {
+                    str(item.get("project_id"))
+                    for item in meta["projects"]
+                    if isinstance(item, dict)
+                }
+                if pid not in valid_ids:
+                    raise ValueError(f"项目不存在: {pid}")
+                entry["project_id"] = pid
+
+        meta["sessions"][session_id] = entry
+        self._write_meta(meta)
+        return {
+            "pinned": bool(entry.get("pinned", False)),
+            "project_id": entry.get("project_id"),
+        }
+
+    def create_session(self, *, project_id: str | None = None) -> Session:
+        if project_id is not None:
+            pid = project_id.strip()
+            if pid and self.get_project(pid) is None:
+                raise ValueError(f"项目不存在: {pid}")
+            project_id = pid or None
+
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(10):
             session_id = generate_session_id()
@@ -294,7 +479,10 @@ class SessionManager:
                 path.touch(exist_ok=False)
             except FileExistsError:
                 continue
-            return Session(session_id=session_id, path=path)
+            session = Session(session_id=session_id, path=path)
+            if project_id is not None:
+                self.update_session_meta(session_id, project_id=project_id)
+            return session
         raise RuntimeError("无法生成唯一的会话 ID")
 
     def get_session(self, session_id: str) -> Session | None:
@@ -335,6 +523,14 @@ class SessionManager:
         if not self.sessions_dir.is_dir():
             return []
 
+        meta = self._read_meta()
+        valid_projects = {
+            str(item.get("project_id"))
+            for item in meta["projects"]
+            if isinstance(item, dict) and item.get("project_id")
+        }
+        session_metas = meta["sessions"]
+
         summaries: list[SessionSummary] = []
         for path in self.sessions_dir.glob("*.jsonl"):
             session_id = path.stem
@@ -363,6 +559,16 @@ class SessionManager:
                     title = message.content.strip()[:40]
                     break
 
+            raw_meta = session_metas.get(session_id)
+            pinned = bool(raw_meta.get("pinned", False)) if isinstance(raw_meta, dict) else False
+            pid = (
+                str(raw_meta.get("project_id"))
+                if isinstance(raw_meta, dict) and raw_meta.get("project_id")
+                else None
+            )
+            if pid not in valid_projects:
+                pid = None
+
             summaries.append(
                 SessionSummary(
                     session_id=session_id,
@@ -370,6 +576,8 @@ class SessionManager:
                     message_count=len(messages),
                     created_at=timestamps[0] if timestamps else stat.st_mtime,
                     updated_at=timestamps[-1] if timestamps else stat.st_mtime,
+                    pinned=pinned,
+                    project_id=pid,
                 )
             )
 
@@ -381,4 +589,9 @@ class SessionManager:
         if session is None:
             return False
         session.path.unlink()
+        if self._meta_path.is_file():
+            meta = self._read_meta()
+            if session_id in meta["sessions"]:
+                meta["sessions"].pop(session_id, None)
+                self._write_meta(meta)
         return True

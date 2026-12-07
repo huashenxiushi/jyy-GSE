@@ -25,6 +25,7 @@ from assistant.core.agents import (
     TaskManager,
     TraceManager,
     filter_tools_for_agent,
+    rebind_tool_work_dir,
 )
 from assistant.core.client import LLMClient, create_client
 from assistant.core.commands import (
@@ -73,11 +74,16 @@ from assistant.core.mcp import (
     load_mcp_configs_from_files,
 )
 from assistant.core.permissions import (
+    PathSandbox,
     PermissionChecker,
     PermissionMode,
     create_default_checker,
 )
-from assistant.core.session import DEFAULT_SESSIONS_DIR, SessionManager
+from assistant.core.session import (
+    DEFAULT_SESSIONS_DIR,
+    ProjectRecord,
+    SessionManager,
+)
 from assistant.core.skills.executor import SkillExecutor
 from assistant.core.skills.loader import SkillLoader
 from assistant.core.skills.parser import SkillDef, SkillValidationError
@@ -142,6 +148,20 @@ class CommandRequest(BaseModel):
 
 class WorktreeRemoveRequest(BaseModel):
     force: bool = False
+
+
+class SessionCreateRequest(BaseModel):
+    project_id: str | None = None
+
+
+class SessionUpdateRequest(BaseModel):
+    pinned: bool | None = None
+    project_id: str | None = None
+
+
+class ProjectCreateRequest(BaseModel):
+    name: str = ""
+    path: str = ""
 
 
 @dataclass
@@ -1123,12 +1143,95 @@ def create_app(
         stats = await asyncio.to_thread(service.sync, force=force)
         return {"stats": stats.to_dict()}
 
+    def _resolve_session_workspace(
+        session_id: str,
+    ) -> tuple[Path, ProjectRecord | None]:
+        """解析会话绑定的项目及其本地代码目录（未绑定时回退默认 project_root）。"""
+        meta = app.state.session_manager.get_session_meta(session_id)
+        project_id = meta.get("project_id")
+        project = (
+            app.state.session_manager.get_project(project_id)
+            if project_id
+            else None
+        )
+        if project is not None and project.path:
+            candidate = Path(project.path).expanduser().resolve()
+            if candidate.is_dir():
+                return candidate, project
+        return project_root, project
+
+    def _build_workspace_runtime(
+        target_dir: Path,
+        session_conversation: ConversationManager,
+    ) -> tuple[ToolRegistry, PermissionChecker, str]:
+        """为绑定独立代码目录的项目会话构造隔离工具、路径沙箱与项目指令（零 os.chdir）。"""
+        resolved = target_dir.resolve()
+        if resolved == project_root:
+            return (
+                app.state.tool_registry,
+                app.state.permission_checker,
+                app.state.instructions,
+            )
+
+        parent_checker: PermissionChecker = app.state.permission_checker
+        scoped_checker = PermissionChecker(
+            sandbox=PathSandbox(resolved),
+            rule_engine=parent_checker.rule_engine,
+            mode=parent_checker.mode,
+            detector=parent_checker.detector,
+        )
+        for item in parent_checker.session_allows:
+            scoped_checker.add_session_allow(
+                item["tool_name"],
+                item["pattern"],
+            )
+
+        scoped_registry = ToolRegistry()
+        parent_registry: ToolRegistry = app.state.tool_registry
+        scoped_instructions = load_instructions(resolved, user_dir=user_root)
+        has_agent_tool = False
+        for tool in parent_registry.list_tools():
+            if isinstance(tool, SubAgentTool):
+                has_agent_tool = True
+                continue
+            scoped_registry.register(rebind_tool_work_dir(tool, resolved))
+            if parent_registry.is_discovered(tool.name):
+                scoped_registry.mark_discovered(tool.name)
+
+        if has_agent_tool:
+            scoped_registry.register(
+                SubAgentTool(
+                    scoped_registry,
+                    client_getter=_current_client,
+                    protocol_getter=_current_protocol,
+                    work_dir=resolved,
+                    permission_checker=scoped_checker,
+                    agent_loader=app.state.agent_loader,
+                    hook_engine=app.state.hook_engine,
+                    task_manager=app.state.task_manager,
+                    trace_manager=app.state.trace_manager,
+                    worktree_manager=WorktreeManager(resolved),
+                    parent_conversation_getter=lambda: session_conversation,
+                    parent_mode_getter=lambda: app.state.mode,
+                    client_resolver=_resolve_model,
+                    on_event=_forward_subagent_event,
+                    instructions=scoped_instructions,
+                )
+            )
+
+        return scoped_registry, scoped_checker, scoped_instructions
+
     @app.get("/api/state")
     async def state() -> dict:
+        work_dir, bound_project = _resolve_session_workspace(
+            app.state.current_session.session_id
+        )
         return {
             "session_id": app.state.current_session.session_id,
             "mode": app.state.mode,
             "current_provider": app.state.current_provider.name,
+            "work_dir": str(work_dir),
+            "project": asdict(bound_project) if bound_project else None,
             "running": _is_generating(app),
             "running_sessions": _running_session_ids(),
             "usage": dict(app.state.total_usage),
@@ -1235,6 +1338,10 @@ def create_app(
         return {
             "current": app.state.current_session.session_id,
             "running_sessions": _running_session_ids(),
+            "projects": [
+                asdict(project)
+                for project in app.state.session_manager.list_projects()
+            ],
             "sessions": [
                 asdict(summary)
                 for summary in app.state.session_manager.list_sessions()
@@ -1248,16 +1355,33 @@ def create_app(
             return False
         return len(app.state.current_session.load_messages()) == 0
 
-    async def _create_or_reuse_session() -> tuple[str, bool]:
-        """当前会话为空或已存在空闲空会话时直接复用，防止反复点击创建一堆空会话。"""
-        if _is_current_session_empty():
+    async def _create_or_reuse_session(
+        project_id: str | None = None,
+    ) -> tuple[str, bool]:
+        """当前会话或同项目下已存在空闲空会话时直接复用，防止反复点击创建一堆空会话。"""
+        target_pid = (project_id or "").strip() or None
+        if (
+            target_pid is not None
+            and app.state.session_manager.get_project(target_pid) is None
+        ):
+            raise HTTPException(status_code=404, detail="项目不存在")
+
+        current_meta = app.state.session_manager.get_session_meta(
+            app.state.current_session.session_id
+        )
+        if (
+            _is_current_session_empty()
+            and current_meta.get("project_id") == target_pid
+        ):
             _reset_runtime_state(clear_conversation=True)
             await _fire_session_transition_hooks()
             return app.state.current_session.session_id, True
 
         for summary in app.state.session_manager.list_sessions():
-            if summary.message_count == 0 and not _is_session_running(
-                summary.session_id
+            if (
+                summary.message_count == 0
+                and summary.project_id == target_pid
+                and not _is_session_running(summary.session_id)
             ):
                 existing = app.state.session_manager.get_session(
                     summary.session_id
@@ -1268,7 +1392,9 @@ def create_app(
                     await _fire_session_transition_hooks()
                     return existing.session_id, True
 
-        session = app.state.session_manager.create_session()
+        session = app.state.session_manager.create_session(
+            project_id=target_pid
+        )
         app.state.current_session = session
         _reset_runtime_state(clear_conversation=True)
         await _fire_session_transition_hooks()
@@ -1319,11 +1445,68 @@ def create_app(
         return True, is_current
 
     @app.post("/api/sessions")
-    async def create_session() -> dict[str, Any]:
+    async def create_session(
+        payload: SessionCreateRequest | None = None,
+    ) -> dict[str, Any]:
         if bool(getattr(app.state, "running_command", False)):
             raise HTTPException(status_code=409, detail="正在执行命令，请等待完成")
-        session_id, reused = await _create_or_reuse_session()
-        return {"session_id": session_id, "reused": reused}
+        project_id = payload.project_id if payload is not None else None
+        session_id, reused = await _create_or_reuse_session(
+            project_id=project_id
+        )
+        return {
+            "session_id": session_id,
+            "reused": reused,
+            "project_id": (project_id or "").strip() or None,
+        }
+
+    @app.patch("/api/sessions/{session_id}")
+    async def update_session(
+        session_id: str,
+        payload: SessionUpdateRequest,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if "pinned" in payload.model_fields_set:
+            kwargs["pinned"] = payload.pinned
+        if "project_id" in payload.model_fields_set:
+            kwargs["project_id"] = payload.project_id
+        try:
+            updated = app.state.session_manager.update_session_meta(
+                session_id,
+                **kwargs,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="会话不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"session_id": session_id, **updated}
+
+    @app.get("/api/projects")
+    async def list_projects() -> dict[str, Any]:
+        return {
+            "projects": [
+                asdict(project)
+                for project in app.state.session_manager.list_projects()
+            ]
+        }
+
+    @app.post("/api/projects")
+    async def create_project(payload: ProjectCreateRequest) -> dict[str, Any]:
+        try:
+            record = app.state.session_manager.create_project(
+                name=payload.name,
+                path=payload.path,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"project": asdict(record)}
+
+    @app.delete("/api/projects/{project_id}")
+    async def delete_project(project_id: str) -> dict[str, Any]:
+        deleted = app.state.session_manager.delete_project(project_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        return {"deleted": project_id}
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, Any]:
@@ -1980,15 +2163,22 @@ def create_app(
             session.append_message(message)
             run.active_events.clear()
 
+        scoped_work_dir, _bound_project = _resolve_session_workspace(
+            session.session_id
+        )
+        scoped_registry, scoped_checker, scoped_instructions = (
+            _build_workspace_runtime(scoped_work_dir, conversation_manager)
+        )
+
         agent = Agent(
             client=app.state.client,
-            registry=app.state.tool_registry,
+            registry=scoped_registry,
             protocol=provider.protocol,
             mode=app.state.mode,
             on_message=_on_message,
-            permission_checker=app.state.permission_checker,
-            work_dir=project_root,
-            instructions=app.state.instructions,
+            permission_checker=scoped_checker,
+            work_dir=scoped_work_dir,
+            instructions=scoped_instructions,
             memory_store=app.state.memory_store,
             skill_loader=app.state.skill_loader,
             active_skills=app.state.active_skills,

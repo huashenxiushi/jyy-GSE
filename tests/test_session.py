@@ -216,3 +216,85 @@ def test_clear_truncates_session_file(tmp_path):
 
     assert session.path.read_text(encoding="utf-8") == ""
     assert session.load_messages() == []
+
+
+def test_projects_crud_and_local_directory_validation(tmp_path):
+    manager = make_manager(tmp_path)
+    repo_a = tmp_path / "repo_alpha"
+    repo_a.mkdir()
+    repo_b = tmp_path / "repo_beta"
+    repo_b.mkdir()
+
+    proj_a = manager.create_project(name="项目A", path=str(repo_a))
+    assert proj_a.name == "项目A"
+    assert proj_a.path == str(repo_a.resolve())
+
+    # 仅填本地目录时自动取目录名作为项目名
+    proj_b = manager.create_project(path=str(repo_b))
+    assert proj_b.name == "repo_beta"
+    assert proj_b.path == str(repo_b.resolve())
+
+    # 纯逻辑分组（不绑定本地目录）也允许
+    proj_logical = manager.create_project(name="纯分组")
+    assert proj_logical.path == ""
+
+    # 非法路径或空名称报错
+    with pytest.raises(ValueError, match="本地目录不存在"):
+        manager.create_project(name="坏路径", path=str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="项目名称不能为空"):
+        manager.create_project(name="   ", path="")
+
+    assert [p.project_id for p in manager.list_projects()] == [
+        proj_a.project_id,
+        proj_b.project_id,
+        proj_logical.project_id,
+    ]
+    assert manager.get_project(proj_a.project_id) == proj_a
+
+    # 在项目A下创建会话并删除项目A：会话记录保留且回到「最近」
+    session = manager.create_session(project_id=proj_a.project_id)
+    session.append_message(Message(role="user", content="保留这条消息"))
+    assert manager.get_session_meta(session.session_id)["project_id"] == proj_a.project_id
+
+    assert manager.delete_project(proj_a.project_id) is True
+    assert manager.delete_project(proj_a.project_id) is False
+    assert manager.get_project(proj_a.project_id) is None
+    assert manager.get_session_meta(session.session_id)["project_id"] is None
+    assert session.path.is_file()
+    assert [m.content for m in session.load_messages()] == ["保留这条消息"]
+
+
+def test_session_meta_pin_assign_and_delete_cleanup(tmp_path):
+    manager = make_manager(tmp_path)
+    proj = manager.create_project(name="工作区")
+    session = manager.create_session()
+
+    updated = manager.update_session_meta(
+        session.session_id,
+        pinned=True,
+        project_id=proj.project_id,
+    )
+    assert updated == {"pinned": True, "project_id": proj.project_id}
+
+    summaries = manager.list_sessions()
+    assert summaries[0].pinned is True
+    assert summaries[0].project_id == proj.project_id
+
+    # 取消置顶与移出项目
+    cleared = manager.update_session_meta(
+        session.session_id,
+        pinned=False,
+        project_id=None,
+    )
+    assert cleared == {"pinned": False, "project_id": None}
+
+    with pytest.raises(FileNotFoundError):
+        manager.update_session_meta("20260101-000000-dead", pinned=True)
+    with pytest.raises(ValueError, match="项目不存在"):
+        manager.update_session_meta(session.session_id, project_id="proj-missing")
+
+    # 删除会话同时清理 _meta.json 中的对应条目
+    manager.update_session_meta(session.session_id, pinned=True)
+    assert manager.delete_session(session.session_id) is True
+    meta_raw = json.loads((tmp_path / "sessions" / "_meta.json").read_text(encoding="utf-8"))
+    assert session.session_id not in meta_raw["sessions"]

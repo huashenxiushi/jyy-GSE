@@ -217,6 +217,330 @@
       letter-spacing: 0.02em;
     }
 
+    .sb-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 10px;
+      padding: 4px 6px;
+      color: var(--muted-2);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .sb-section-head:first-child { margin-top: 2px; }
+
+    .sb-section-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 4px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted-2);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .sb-section-toggle:hover { color: var(--text); background: var(--surface); }
+    .sb-section-toggle svg { width: 12px; height: 12px; transition: transform 0.15s ease; }
+    .sb-section-toggle.collapsed svg { transform: rotate(-90deg); }
+
+    .sb-section-add {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted-2);
+      cursor: pointer;
+    }
+
+    .sb-section-add:hover { color: var(--text); background: var(--surface); }
+    .sb-section-add svg { width: 14px; height: 14px; }
+
+    .sb-project-group {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .sb-project-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 8px;
+      border-radius: 9px;
+      color: var(--text-2);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .sb-project-row:hover { background: var(--surface); color: var(--text); }
+    .sb-project-icon { flex: 0 0 auto; width: 15px; height: 15px; color: var(--muted); }
+    .sb-project-name {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sb-project-path-dot {
+      flex: 0 0 auto;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--ok);
+      opacity: 0.75;
+    }
+
+    .sb-project-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+
+    .sb-project-row:hover .sb-project-actions { opacity: 1; }
+
+    .sb-project-children {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      padding-left: 18px;
+    }
+
+    .sb-project-empty {
+      padding: 4px 10px 6px;
+      color: var(--muted-2);
+      font-size: 11.5px;
+    }
+
+    .sb-item-actions {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 1px;
+    }
+
+    .sb-mini-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted-2);
+      font-size: 12px;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+    }
+
+    .sb-mini-btn svg { width: 13px; height: 13px; }
+    .sb-item:hover .sb-mini-btn,
+    .sb-item.active .sb-mini-btn,
+    .sb-project-row:hover .sb-mini-btn { opacity: 1; }
+    .sb-mini-btn.pinned { opacity: 1; color: var(--brand); }
+    .sb-mini-btn:hover { color: var(--text); background: var(--surface-2); }
+    .sb-mini-btn.danger:hover { color: var(--danger); background: var(--danger-soft); }
+    .sb-mini-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+
+    .tb-project-pill {
+      flex: 0 0 auto;
+      max-width: 180px;
+      padding: 2px 8px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* ============================================================
+       Codex 风格会话目录条（Outline Minimap）
+       ============================================================ */
+    .outline-rail {
+      position: absolute;
+      left: 12px;
+      top: 50%;
+      transform: translateY(-50%);
+      z-index: 22;
+      display: none;
+      align-items: center;
+    }
+
+    .outline-ticks {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 7px;
+      padding: 10px 8px;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+
+    .outline-tick {
+      display: block;
+      width: 10px;
+      height: 2px;
+      padding: 0;
+      border: none;
+      border-radius: 999px;
+      background: var(--muted-2);
+      opacity: 0.55;
+      cursor: pointer;
+      transition: width 0.18s ease, background 0.18s ease, opacity 0.18s ease;
+    }
+
+    .outline-tick:hover {
+      width: 16px;
+      opacity: 0.9;
+      background: var(--text-2);
+    }
+
+    .outline-tick.active {
+      width: 18px;
+      opacity: 1;
+      background: var(--text);
+    }
+
+    .outline-popover {
+      position: absolute;
+      left: calc(100% + 4px);
+      top: 50%;
+      transform: translateY(-50%) translateX(-6px);
+      width: 268px;
+      max-height: min(62vh, 420px);
+      overflow-y: auto;
+      padding: 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      background: var(--panel);
+      box-shadow: var(--shadow-lg);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+      scrollbar-width: thin;
+    }
+
+    .outline-rail:hover .outline-popover,
+    .outline-rail:focus-within .outline-popover {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(-50%) translateX(0);
+    }
+
+    .outline-pop-head {
+      padding: 2px 8px 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted-2);
+      letter-spacing: 0.03em;
+    }
+
+    .outline-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 8px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text-2);
+      font-size: 12.5px;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .outline-item:hover { background: var(--surface); color: var(--text); }
+    .outline-item.active { background: var(--surface-2); color: var(--text); font-weight: 600; }
+
+    .outline-idx {
+      flex: 0 0 auto;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted-2);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .outline-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .message.jump-highlight .bubble {
+      box-shadow: 0 0 0 2px var(--brand), 0 0 18px var(--brand-soft);
+      transition: box-shadow 0.25s ease;
+    }
+
+    .modal-field {
+      margin-bottom: 12px;
+    }
+
+    .modal-field label {
+      display: block;
+      margin-bottom: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-2);
+    }
+
+    .modal-input {
+      width: 100%;
+      height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--panel-2);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .modal-input:focus { border-color: var(--brand); }
+    .modal-hint {
+      margin-top: 4px;
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .floating-menu {
+      position: fixed;
+      z-index: 95;
+      min-width: 190px;
+      max-width: 260px;
+      padding: 6px;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      background: var(--panel);
+      box-shadow: var(--shadow-lg);
+    }
+
     .sb-head-actions {
       display: flex;
       align-items: center;
@@ -1928,7 +2252,9 @@
       .topbar,
       .composer { padding-left: 20px; padding-right: 20px; }
 
-      .messages { padding-left: 20px; padding-right: 20px; }
+      .messages { padding-left: 44px; padding-right: 24px; }
+
+      .outline-rail { display: flex; }
     }
 
     @media (max-width: 640px) {
@@ -1986,7 +2312,6 @@
           <span>新聊天</span>
         </button>
       </div>
-      <div class="sb-section-label">最近</div>
       <div id="sessionList" class="sb-list" role="list"></div>
       <div class="sb-foot">
         <button id="themeToggleBtn" class="btn sm" type="button">浅色主题</button>
@@ -2006,6 +2331,7 @@
           <svg class="tb-folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
           </svg>
+          <span id="activeProjectBadge" class="tb-project-pill" hidden></span>
           <span id="activeSessionTitle" class="tb-session-title">新会话</span>
           <!-- 扩展位：审批中心 / 深度研究 / 评测 入口将在此处追加 -->
         </div>
@@ -2036,6 +2362,13 @@
       </header>
 
       <div class="messages-wrap">
+        <nav id="outlineRail" class="outline-rail" aria-label="会话目录" hidden>
+          <div id="outlineTicks" class="outline-ticks"></div>
+          <div id="outlinePopover" class="outline-popover">
+            <div class="outline-pop-head">会话目录</div>
+            <div id="outlineList"></div>
+          </div>
+        </nav>
         <main id="messages" class="messages" aria-live="polite"></main>
         <div id="emptyState" class="empty-state" hidden>
           <div class="empty-title">今天想一起完成什么？</div>
@@ -2265,6 +2598,27 @@
     </div>
   </div>
 
+  <div id="projectModalBackdrop" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
+      <h3 id="projectModalTitle">新建项目</h3>
+      <div class="modal-field">
+        <label for="projectNameInput">项目名称</label>
+        <input id="projectNameInput" class="modal-input" type="text" placeholder="例如：jyy-GSE（留空则自动取目录名）">
+      </div>
+      <div class="modal-field">
+        <label for="projectPathInput">绑定本地代码目录（可选）</label>
+        <input id="projectPathInput" class="modal-input" type="text" placeholder="例如：D:\Coding\my-project">
+        <div class="modal-hint">绑定后，该项目下的会话会自动在该目录内读写文件、执行命令并启用独立路径沙箱。</div>
+      </div>
+      <div class="modal-actions">
+        <button id="projectModalCancelBtn" class="btn" type="button">取消</button>
+        <button id="projectModalConfirmBtn" class="btn primary" type="button">创建项目</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="assignProjectMenu" class="floating-menu" role="menu" hidden></div>
+
   <script>
     "use strict";
 
@@ -2272,8 +2626,18 @@
 
     const messagesEl = $("messages");
     const emptyStateEl = $("emptyState");
+    const activeProjectBadgeEl = $("activeProjectBadge");
     const activeSessionTitleEl = $("activeSessionTitle");
+    const outlineRailEl = $("outlineRail");
+    const outlineTicksEl = $("outlineTicks");
+    const outlineListEl = $("outlineList");
     const scrollBottomBtn = $("scrollBottomBtn");
+    const projectModalBackdrop = $("projectModalBackdrop");
+    const projectNameInput = $("projectNameInput");
+    const projectPathInput = $("projectPathInput");
+    const projectModalCancelBtn = $("projectModalCancelBtn");
+    const projectModalConfirmBtn = $("projectModalConfirmBtn");
+    const assignProjectMenu = $("assignProjectMenu");
     const inputEl = $("input");
     const sendBtn = $("sendBtn");
     const sendIcon = $("sendIcon");
@@ -2547,6 +2911,88 @@
 
     function syncEmptyState() {
       emptyStateEl.hidden = messagesEl.childElementCount > 0;
+      rebuildOutlineMinimap();
+    }
+
+    /* ---------- 会话目录条（Outline Minimap） ---------- */
+
+    let outlineTargets = [];
+    let outlineScrollPending = false;
+
+    function jumpToTurn(index) {
+      const target = outlineTargets[index];
+      if (!target || !target.isConnected) return;
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.classList.remove("jump-highlight");
+      void target.offsetWidth;
+      target.classList.add("jump-highlight");
+      setTimeout(() => target.classList.remove("jump-highlight"), 1200);
+      setActiveOutlineIndex(index);
+    }
+
+    function setActiveOutlineIndex(activeIdx) {
+      outlineTicksEl.querySelectorAll(".outline-tick").forEach((el, idx) => {
+        el.classList.toggle("active", idx === activeIdx);
+      });
+      outlineListEl.querySelectorAll(".outline-item").forEach((el, idx) => {
+        el.classList.toggle("active", idx === activeIdx);
+      });
+    }
+
+    function updateActiveOutlineFromScroll() {
+      if (!outlineTargets.length) return;
+      const containerRect = messagesEl.getBoundingClientRect();
+      const focusY = containerRect.top + containerRect.height * 0.35;
+      let activeIdx = 0;
+      for (let i = 0; i < outlineTargets.length; i++) {
+        const rect = outlineTargets[i].getBoundingClientRect();
+        if (rect.top <= focusY) {
+          activeIdx = i;
+        } else {
+          break;
+        }
+      }
+      setActiveOutlineIndex(activeIdx);
+    }
+
+    function rebuildOutlineMinimap() {
+      outlineTargets = Array.from(messagesEl.querySelectorAll(".message.user"));
+      outlineTicksEl.innerHTML = "";
+      outlineListEl.innerHTML = "";
+      if (outlineTargets.length === 0) {
+        outlineRailEl.hidden = true;
+        return;
+      }
+      outlineRailEl.hidden = false;
+      outlineTargets.forEach((el, idx) => {
+        const textEl = el.querySelector(".content");
+        const raw = (textEl ? textEl.textContent : el.textContent) || "";
+        const label = raw.replace(/\s+/g, " ").trim() || "第 " + (idx + 1) + " 轮";
+        const shortLabel = label.length > 36 ? label.slice(0, 36) + "…" : label;
+
+        const tick = document.createElement("button");
+        tick.type = "button";
+        tick.className = "outline-tick";
+        tick.title = shortLabel;
+        tick.setAttribute("aria-label", "跳转到第 " + (idx + 1) + " 轮：" + shortLabel);
+        tick.addEventListener("click", () => jumpToTurn(idx));
+        outlineTicksEl.appendChild(tick);
+
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "outline-item";
+        const num = document.createElement("span");
+        num.className = "outline-idx";
+        num.textContent = String(idx + 1).padStart(2, "0");
+        const txt = document.createElement("span");
+        txt.className = "outline-text";
+        txt.textContent = shortLabel;
+        item.appendChild(num);
+        item.appendChild(txt);
+        item.addEventListener("click", () => jumpToTurn(idx));
+        outlineListEl.appendChild(item);
+      });
+      updateActiveOutlineFromScroll();
     }
 
     // 任何追加/清空都会自动同步空状态，避免遗漏调用点。
@@ -3806,60 +4252,356 @@
       });
     }
 
-    /* ---------- 会话列表（左侧栏） ---------- */
+    /* ---------- 会话列表：置顶 / 项目 / 最近 ---------- */
+
+    let projectsCache = [];
+    let projectsSectionCollapsed = false;
+    const collapsedProjects = new Set();
+
+    try {
+      projectsSectionCollapsed =
+        localStorage.getItem("gse-projects-collapsed") === "1";
+      const savedFold = JSON.parse(
+        localStorage.getItem("gse-project-folds") || "[]"
+      );
+      if (Array.isArray(savedFold)) {
+        savedFold.forEach((id) => collapsedProjects.add(String(id)));
+      }
+    } catch (_) {}
+
+    function saveProjectFoldState() {
+      try {
+        localStorage.setItem(
+          "gse-projects-collapsed",
+          projectsSectionCollapsed ? "1" : "0"
+        );
+        localStorage.setItem(
+          "gse-project-folds",
+          JSON.stringify(Array.from(collapsedProjects))
+        );
+      } catch (_) {}
+    }
+
+    function closeAssignProjectMenu() {
+      assignProjectMenu.hidden = true;
+      assignProjectMenu.innerHTML = "";
+    }
+
+    function openAssignProjectMenu(session, anchorEl) {
+      closeAssignProjectMenu();
+      const head = document.createElement("div");
+      head.className = "outline-pop-head";
+      head.textContent = "移动会话到项目";
+      assignProjectMenu.appendChild(head);
+
+      const noneBtn = document.createElement("button");
+      noneBtn.type = "button";
+      noneBtn.className =
+        "popover-item" + (!session.project_id ? " active" : "");
+      noneBtn.textContent = "最近（无项目）";
+      noneBtn.addEventListener("click", () => {
+        closeAssignProjectMenu();
+        updateSessionMeta(session.session_id, { project_id: null });
+      });
+      assignProjectMenu.appendChild(noneBtn);
+
+      if (projectsCache.length) {
+        const div = document.createElement("div");
+        div.className = "mode-divider";
+        assignProjectMenu.appendChild(div);
+        projectsCache.forEach((proj) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className =
+            "popover-item" +
+            (session.project_id === proj.project_id ? " active" : "");
+          const nameSpan = document.createElement("span");
+          nameSpan.textContent = proj.name;
+          btn.appendChild(nameSpan);
+          if (proj.path) {
+            const meta = document.createElement("span");
+            meta.className = "popover-item-meta";
+            meta.textContent = "本地目录";
+            btn.appendChild(meta);
+          }
+          btn.title = proj.path || proj.name;
+          btn.addEventListener("click", () => {
+            closeAssignProjectMenu();
+            updateSessionMeta(session.session_id, {
+              project_id: proj.project_id,
+            });
+          });
+          assignProjectMenu.appendChild(btn);
+        });
+      } else {
+        const createBtn = document.createElement("button");
+        createBtn.type = "button";
+        createBtn.className = "popover-item";
+        createBtn.textContent = "+ 先新建一个项目…";
+        createBtn.addEventListener("click", () => {
+          closeAssignProjectMenu();
+          openProjectModal();
+        });
+        assignProjectMenu.appendChild(createBtn);
+      }
+
+      const rect = anchorEl.getBoundingClientRect();
+      assignProjectMenu.hidden = false;
+      const top = Math.min(
+        window.innerHeight - assignProjectMenu.offsetHeight - 12,
+        Math.max(12, rect.bottom + 4)
+      );
+      const left = Math.min(
+        window.innerWidth - assignProjectMenu.offsetWidth - 12,
+        Math.max(12, rect.left)
+      );
+      assignProjectMenu.style.top = top + "px";
+      assignProjectMenu.style.left = left + "px";
+    }
+
+    function createSessionRow(session, runningSet) {
+      const isRunning = runningSet.has(session.session_id);
+      const item = document.createElement("div");
+      item.className =
+        "sb-item" + (session.session_id === currentSessionId ? " active" : "");
+      item.dataset.sessionId = session.session_id;
+      item.setAttribute("role", "listitem");
+      item.tabIndex = 0;
+
+      if (isRunning) {
+        const dot = document.createElement("span");
+        dot.className = "sb-item-running";
+        dot.title = "后台生成中";
+        item.appendChild(dot);
+      }
+
+      const title = document.createElement("span");
+      title.className = "sb-item-title";
+      title.textContent = session.title || "新会话";
+      title.title = session.title || "";
+      item.appendChild(title);
+
+      const count = document.createElement("span");
+      count.className = "sb-item-count";
+      count.textContent = String(session.message_count ?? 0);
+      item.appendChild(count);
+
+      const actions = document.createElement("span");
+      actions.className = "sb-item-actions";
+
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "sb-mini-btn sb-item-pin" + (session.pinned ? " pinned" : "");
+      pinBtn.title = session.pinned ? "取消置顶" : "置顶会话";
+      pinBtn.setAttribute("aria-label", pinBtn.title);
+      pinBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" fill="' +
+        (session.pinned ? "currentColor" : "none") +
+        '" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"></line><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path></svg>';
+      pinBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        updateSessionMeta(session.session_id, { pinned: !session.pinned });
+      });
+
+      const moveBtn = document.createElement("button");
+      moveBtn.type = "button";
+      moveBtn.className = "sb-mini-btn sb-item-move";
+      moveBtn.title = "归入/移出项目";
+      moveBtn.setAttribute("aria-label", "归入或移出项目");
+      moveBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
+      moveBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openAssignProjectMenu(session, moveBtn);
+      });
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "sb-mini-btn danger sb-item-del";
+      del.textContent = "✕";
+      del.title = isRunning ? "后台生成中，请先停止" : "删除会话";
+      del.disabled = isRunning;
+      del.setAttribute("aria-label", "删除会话 " + (session.title || ""));
+
+      actions.appendChild(pinBtn);
+      actions.appendChild(moveBtn);
+      actions.appendChild(del);
+      item.appendChild(actions);
+      return item;
+    }
 
     function renderSessions(data) {
       const sessions = data.sessions || [];
+      projectsCache = data.projects || [];
       const runningSet = new Set(data.running_sessions || []);
       currentSessionId = data.current || "";
       sessionListEl.innerHTML = "";
 
-      if (!sessions.length) {
-        const empty = document.createElement("div");
-        empty.className = "sb-empty";
-        empty.textContent = "暂无历史会话";
-        sessionListEl.appendChild(empty);
+      const pinnedSessions = sessions.filter((s) => Boolean(s.pinned));
+      const projectMap = new Map();
+      projectsCache.forEach((p) => projectMap.set(p.project_id, p));
+
+      // 1. 置顶区
+      if (pinnedSessions.length) {
+        const head = document.createElement("div");
+        head.className = "sb-section-head";
+        head.textContent = "置顶";
+        sessionListEl.appendChild(head);
+        pinnedSessions.forEach((session) => {
+          sessionListEl.appendChild(createSessionRow(session, runningSet));
+        });
       }
 
-      sessions.forEach((session) => {
-        const isRunning = runningSet.has(session.session_id);
-        const item = document.createElement("div");
-        item.className =
-          "sb-item" + (session.session_id === currentSessionId ? " active" : "");
-        item.dataset.sessionId = session.session_id;
-        item.setAttribute("role", "listitem");
-        item.tabIndex = 0;
+      // 2. 项目区（可折叠 + 新建项目）
+      const projHead = document.createElement("div");
+      projHead.className = "sb-section-head";
 
-        if (isRunning) {
-          const dot = document.createElement("span");
-          dot.className = "sb-item-running";
-          dot.title = "后台生成中";
-          item.appendChild(dot);
-        }
-
-        const title = document.createElement("span");
-        title.className = "sb-item-title";
-        title.textContent = session.title || "未命名会话";
-        title.title = session.title || "";
-
-        const count = document.createElement("span");
-        count.className = "sb-item-count";
-        count.textContent = String(session.message_count ?? 0);
-
-        const del = document.createElement("button");
-        del.type = "button";
-        del.className = "sb-item-del";
-        del.textContent = "✕";
-        del.title = isRunning ? "后台生成中，请先停止" : "删除会话";
-        del.disabled = isRunning;
-        del.setAttribute("aria-label", "删除会话 " + (session.title || ""));
-
-        item.appendChild(title);
-        item.appendChild(count);
-        item.appendChild(del);
-        sessionListEl.appendChild(item);
+      const projToggle = document.createElement("button");
+      projToggle.type = "button";
+      projToggle.className =
+        "sb-section-toggle" + (projectsSectionCollapsed ? " collapsed" : "");
+      projToggle.innerHTML =
+        '<span>项目</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>';
+      projToggle.addEventListener("click", () => {
+        projectsSectionCollapsed = !projectsSectionCollapsed;
+        saveProjectFoldState();
+        renderSessions(data);
       });
 
+      const addProjBtn = document.createElement("button");
+      addProjBtn.type = "button";
+      addProjBtn.className = "sb-section-add";
+      addProjBtn.title = "新建项目（可绑定本地代码目录）";
+      addProjBtn.setAttribute("aria-label", "新建项目");
+      addProjBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>';
+      addProjBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openProjectModal();
+      });
+
+      projHead.appendChild(projToggle);
+      projHead.appendChild(addProjBtn);
+      sessionListEl.appendChild(projHead);
+
+      if (!projectsSectionCollapsed) {
+        if (!projectsCache.length) {
+          const emptyProj = document.createElement("div");
+          emptyProj.className = "sb-project-empty";
+          emptyProj.textContent = "点击 + 新建项目并绑定本地目录";
+          sessionListEl.appendChild(emptyProj);
+        } else {
+          projectsCache.forEach((proj) => {
+            const group = document.createElement("div");
+            group.className = "sb-project-group";
+            const isFolded = collapsedProjects.has(proj.project_id);
+
+            const row = document.createElement("div");
+            row.className = "sb-project-row";
+            row.title = proj.path
+              ? proj.name + "\n目录：" + proj.path
+              : proj.name;
+            row.innerHTML =
+              '<svg class="sb-project-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
+
+            const nameEl = document.createElement("span");
+            nameEl.className = "sb-project-name";
+            nameEl.textContent = proj.name;
+            row.appendChild(nameEl);
+
+            if (proj.path) {
+              const pDot = document.createElement("span");
+              pDot.className = "sb-project-path-dot";
+              pDot.title = "已绑定目录：" + proj.path;
+              row.appendChild(pDot);
+            }
+
+            const pActions = document.createElement("span");
+            pActions.className = "sb-project-actions";
+
+            const newInProjBtn = document.createElement("button");
+            newInProjBtn.type = "button";
+            newInProjBtn.className = "sb-mini-btn";
+            newInProjBtn.textContent = "+";
+            newInProjBtn.title = "在「" + proj.name + "」下新建聊天";
+            newInProjBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              collapsedProjects.delete(proj.project_id);
+              saveProjectFoldState();
+              createSession(proj.project_id);
+            });
+
+            const delProjBtn = document.createElement("button");
+            delProjBtn.type = "button";
+            delProjBtn.className = "sb-mini-btn danger";
+            delProjBtn.textContent = "✕";
+            delProjBtn.title = "删除项目（仅移回最近，不删会话）";
+            delProjBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              deleteProject(proj);
+            });
+
+            pActions.appendChild(newInProjBtn);
+            pActions.appendChild(delProjBtn);
+            row.appendChild(pActions);
+
+            row.addEventListener("click", () => {
+              if (collapsedProjects.has(proj.project_id)) {
+                collapsedProjects.delete(proj.project_id);
+              } else {
+                collapsedProjects.add(proj.project_id);
+              }
+              saveProjectFoldState();
+              renderSessions(data);
+            });
+
+            group.appendChild(row);
+
+            if (!isFolded) {
+              const children = document.createElement("div");
+              children.className = "sb-project-children";
+              const projSessions = sessions.filter(
+                (s) => !s.pinned && s.project_id === proj.project_id
+              );
+              if (!projSessions.length) {
+                const hint = document.createElement("div");
+                hint.className = "sb-project-empty";
+                hint.textContent = "暂无会话，点击右侧 + 新建";
+                children.appendChild(hint);
+              } else {
+                projSessions.forEach((session) => {
+                  children.appendChild(createSessionRow(session, runningSet));
+                });
+              }
+              group.appendChild(children);
+            }
+
+            sessionListEl.appendChild(group);
+          });
+        }
+      }
+
+      // 3. 最近区（未置顶且未归入项目的普通会话）
+      const recentSessions = sessions.filter(
+        (s) => !s.pinned && !s.project_id
+      );
+      const recentHead = document.createElement("div");
+      recentHead.className = "sb-section-head";
+      recentHead.textContent = "最近";
+      sessionListEl.appendChild(recentHead);
+
+      if (!recentSessions.length) {
+        const empty = document.createElement("div");
+        empty.className = "sb-empty";
+        empty.textContent = sessions.length ? "普通会话已归入置顶或项目" : "暂无历史会话";
+        sessionListEl.appendChild(empty);
+      } else {
+        recentSessions.forEach((session) => {
+          sessionListEl.appendChild(createSessionRow(session, runningSet));
+        });
+      }
+
+      // 同步顶栏当前会话标题与绑定项目徽标
       const activeSession = sessions.find(
         (session) => session.session_id === currentSessionId
       );
@@ -3867,8 +4609,94 @@
         activeSessionTitleEl.textContent =
           (activeSession && activeSession.title) || "新会话";
       }
+      if (activeProjectBadgeEl) {
+        const boundProj =
+          activeSession && activeSession.project_id
+            ? projectMap.get(activeSession.project_id)
+            : null;
+        if (boundProj) {
+          activeProjectBadgeEl.hidden = false;
+          activeProjectBadgeEl.textContent = boundProj.name;
+          activeProjectBadgeEl.title = boundProj.path
+            ? "工作目录：" + boundProj.path
+            : "项目：" + boundProj.name;
+        } else {
+          activeProjectBadgeEl.hidden = true;
+          activeProjectBadgeEl.textContent = "";
+        }
+      }
 
       updateSessionControls();
+    }
+
+    async function updateSessionMeta(sessionId, patch) {
+      try {
+        await apiFetch("/api/sessions/" + encodeURIComponent(sessionId), {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        await refreshSessions();
+      } catch (error) {
+        showToast(error.message);
+      }
+    }
+
+    function openProjectModal() {
+      projectNameInput.value = "";
+      projectPathInput.value = "";
+      projectModalBackdrop.hidden = false;
+      projectNameInput.focus();
+    }
+
+    function closeProjectModal() {
+      projectModalBackdrop.hidden = true;
+    }
+
+    async function submitCreateProject() {
+      const name = projectNameInput.value.trim();
+      const path = projectPathInput.value.trim();
+      if (!name && !path) {
+        showToast("请至少填写项目名称或本地目录路径");
+        projectNameInput.focus();
+        return;
+      }
+      projectModalConfirmBtn.disabled = true;
+      try {
+        await apiFetch("/api/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, path }),
+        });
+        projectsSectionCollapsed = false;
+        saveProjectFoldState();
+        closeProjectModal();
+        await refreshSessions();
+        showToast("项目已创建", "info");
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        projectModalConfirmBtn.disabled = false;
+      }
+    }
+
+    async function deleteProject(proj) {
+      const confirmed = await confirmDialog(
+        "删除项目",
+        "确定删除项目「" +
+          proj.name +
+          "」吗？该项目下的聊天记录不会被删除，将自动移回「最近」。"
+      );
+      if (!confirmed) return;
+      try {
+        await apiFetch("/api/projects/" + encodeURIComponent(proj.project_id), {
+          method: "DELETE",
+        });
+        await refreshSessions();
+        showToast("项目已删除", "info");
+      } catch (error) {
+        showToast(error.message);
+      }
     }
 
     async function refreshSessions() {
@@ -3963,10 +4791,18 @@
       }
     }
 
-    async function createSession() {
+    async function createSession(projectId) {
+      const targetProjectId =
+        typeof projectId === "string" && projectId.trim()
+          ? projectId.trim()
+          : null;
       const previousId = currentSessionId;
       try {
-        const data = await apiFetch("/api/sessions", { method: "POST" });
+        const data = await apiFetch("/api/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ project_id: targetProjectId }),
+        });
         currentSessionId = data.session_id;
         if (data.reused && previousId === data.session_id) {
           showToast("当前已是空白新会话", "info");
@@ -4169,10 +5005,35 @@
       scrollBottomBtn.hidden = distance < 140;
     }
 
-    messagesEl.addEventListener("scroll", syncScrollBottomBtn, {
-      passive: true,
-    });
+    messagesEl.addEventListener(
+      "scroll",
+      () => {
+        syncScrollBottomBtn();
+        if (!outlineScrollPending) {
+          outlineScrollPending = true;
+          requestAnimationFrame(() => {
+            updateActiveOutlineFromScroll();
+            outlineScrollPending = false;
+          });
+        }
+      },
+      { passive: true }
+    );
     scrollBottomBtn.addEventListener("click", scrollToBottom);
+
+    projectModalCancelBtn.addEventListener("click", closeProjectModal);
+    projectModalConfirmBtn.addEventListener("click", submitCreateProject);
+    projectModalBackdrop.addEventListener("click", (event) => {
+      if (event.target === projectModalBackdrop) closeProjectModal();
+    });
+    [projectNameInput, projectPathInput].forEach((el) => {
+      el.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          submitCreateProject();
+        }
+      });
+    });
 
     modeTrigger.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -4217,10 +5078,25 @@
       if (!quickMenu.hidden && !quickPicker.contains(event.target)) {
         closeQuickMenu();
       }
+      if (
+        !assignProjectMenu.hidden &&
+        !assignProjectMenu.contains(event.target) &&
+        !event.target.closest(".sb-item-move")
+      ) {
+        closeAssignProjectMenu();
+      }
     });
 
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
+      if (!projectModalBackdrop.hidden) {
+        closeProjectModal();
+        return;
+      }
+      if (!assignProjectMenu.hidden) {
+        closeAssignProjectMenu();
+        return;
+      }
       if (!modalBackdrop.hidden) {
         closeModal(false);
         return;
@@ -4336,6 +5212,7 @@
     sessionListEl.addEventListener("click", (event) => {
       const item = event.target.closest(".sb-item");
       if (!item) return;
+      if (event.target.closest(".sb-item-pin, .sb-item-move")) return;
       const target = item.dataset.sessionId;
       if (event.target.closest(".sb-item-del")) {
         deleteSession(target);
@@ -4347,12 +5224,12 @@
     sessionListEl.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       const item = event.target.closest(".sb-item");
-      if (!item || event.target.closest(".sb-item-del")) return;
+      if (!item || event.target.closest(".sb-mini-btn")) return;
       event.preventDefault();
       loadSession(item.dataset.sessionId);
     });
 
-    newSessionBtn.addEventListener("click", createSession);
+    newSessionBtn.addEventListener("click", () => createSession(null));
 
     emptyStateEl.addEventListener("click", (event) => {
       const chip = event.target.closest(".chip");
